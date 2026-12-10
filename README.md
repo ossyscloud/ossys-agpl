@@ -5,7 +5,7 @@ holds MuPDF (mutool, and its viewer, /apps/Office/!PDF) and Ghostscript (gs,
 ps2pdf and eps2pdf).
 
 Licence: AGPL-3.0-or-later. NOTICE says which files are under which licence;
-the recipes and tests are OSSys's own, BSD-3-Clause.
+OSSys's own files here (the recipes, the scripts, the applications and the tests) are under AGPL-3.0-or-later, as the component is.
 
 Optional: an image built without it simply has none of its applications. It
 builds on the base.
