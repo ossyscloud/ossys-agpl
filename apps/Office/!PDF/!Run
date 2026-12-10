@@ -1,0 +1,6 @@
+#!/bin/sh
+# !Run for PDF: MuPDF's viewer (components/ossys-agpl/ports/mupdf; AGPL-3.0, its licence and where its source is in
+# /usr/share/doc/mupdf), in a window of its own with the document's first page. Of the plain form:
+# whoever runs it starts the program itself, with no shell. Keys: F1 lists them;
+# Page Up and Down, space and b turn pages, + and - zoom, the arrows and the wheel scroll, / searches.
+exec /usr/bin/mutool view "$@"

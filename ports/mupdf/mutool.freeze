@@ -1,0 +1,18 @@
+# The wait-path list of mutool: the functions on its stack at its waits, recorded by
+# node packages/cli/src/freeze-list.ts .cache/ports/mupdf-1.28.7-source/build/ossys/mutool --seconds 12 --list components/ossys-agpl/ports/mupdf/mutool.freeze --as /tmp/bin/mutool -- /tmp/bin/mutool view '/apps/Games/!Doom/doc/Freedoom-COPYING.txt'. Only these are instrumented with Asyncify.
+OSSYS_WaitEventTimeout
+SDL_WaitEvent
+SDL_WaitEventTimeout
+__libc_start_main
+__main_void
+__ossys_call_signalled
+__ossys_signalled
+_start
+libc_start_main_stage2
+main
+muview_main
+ossys_call
+ossys_first_send
+sched_yield
+start_main
+wimp_events_wait

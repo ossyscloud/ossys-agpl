@@ -1,0 +1,15 @@
+#!/bin/sh
+# PostScript and EPS for PDF: MuPDF reads no PostScript, so Ghostscript (/usr/bin/gs; AGPL-3.0, its licence and
+# where its source is in /usr/share/doc/ghostscript) makes it a PDF in /tmp first, which MuPDF's viewer shows
+# (an EPS on a page the size of its picture). The PDF is deleted when the window closes.
+[ $# -ge 1 ] || { echo "ShowPS: no file given" >&2; exit 2; }
+dir="$(mktemp -d /tmp/PDF.XXXXXX)" || exit 1
+trap 'rm -rf "$dir"' EXIT
+name="${1##*/}"
+pdf="$dir/${name%.*}.pdf"
+case "$1" in
+  *.eps|*.EPS|*.epsf|*.EPSF) crop=-dEPSCrop ;;
+  *) crop= ;;
+esac
+gs -P- -dSAFER -q -dNOPAUSE -dBATCH $crop -sDEVICE=pdfwrite -sstdout=%stderr "-sOutputFile=$pdf" "$1" || exit 1
+/usr/bin/mutool view "$pdf"

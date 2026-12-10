@@ -1,0 +1,26 @@
+{
+  "name": "ossys-agpl",
+  "licence": "AGPL-3.0-or-later",
+  "required": false,
+  "needs": [
+    "ossys"
+  ],
+  "ports": [
+    "mupdf",
+    "ghostscript"
+  ],
+  "apps": [
+    "Office/!PDF"
+  ],
+  "bundles": [
+    "usr/share/ghostscript/10.08.0/Resource/Init",
+    "usr/share/ghostscript/10.08.0/iccprofiles"
+  ],
+  "iconsets": [],
+  "tests": [
+    "ports/mupdf/test/run.ts",
+    "tests/checkpoint.test.ts",
+    "tests/pdf.spec.ts",
+    "tests/tools.test.ts"
+  ]
+}

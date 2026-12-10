@@ -1,0 +1,30 @@
+# Switched off (9 Dec 2026): Ghostscript's list is in use only when this file is named gs.freeze (a rename puts it back). Recorded and
+# shown to work, but it costs in use (about +19% on interpreter-bound PostScript), so it is
+# left off for now. While it is off the recipe installs the program as before, without a list.
+# The wait-path list of gs: the functions on its stack at its waits, recorded by
+# node packages/cli/src/freeze-list.ts .cache/ports/ghostscript-10.08.0/bin/gs --from 4 --seconds 10 --type '/x 41 def|x 1 add =|count =' --list components/ossys-agpl/ports/ghostscript/gs.freeze --as /tmp/bin/gs -- /bin/env TERM=xterm /bin/python -c 'import pty; pty.spawn(["/tmp/bin/gs"])' (its start, reading the init files, left out: --from), then the same with -- /bin/env TERM=xterm /tmp/bin/gs -dNODISPLAY, which adds nothing. Only these are instrumented with Asyncify.
+__libc_start_main
+__main_void
+__ossys_signalled
+__syscall_cp
+_start
+gp_readline
+gp_stdin_read
+gs_interpret
+gs_main_run_string_with_length
+gsapi_run_string
+libc_start_main_stage2
+main
+psapi_run_string_with_length
+read
+s_stdin_read_process
+sccp
+spgetcc
+sreadbuf
+sreadline
+start_main
+zexecuteonly
+zfile
+zfilelineedit
+zreadline_from
+zsystemvmfile

@@ -1,0 +1,11 @@
+#!/bin/sh
+# !Boot for PDF: the documents MuPDF opens (PDF, XPS, EPUB, FictionBook, comic books), and
+# PostScript and EPS, which ShowPS has Ghostscript make a PDF of first.
+filer type pdf "$APP/!Run"
+filer type xps "$APP/!Run"
+filer type oxps "$APP/!Run"
+filer type epub "$APP/!Run"
+filer type fb2 "$APP/!Run"
+filer type cbz "$APP/!Run"
+filer type ps "$APP/ShowPS"
+filer type eps "$APP/ShowPS"

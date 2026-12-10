@@ -1,0 +1,81 @@
+// MuPDF's viewer, !PDF, on the desktop. Moved from the base's tests/e2e/sdl.spec.ts with the split.
+import { expect, test } from "@playwright/test";
+import { boot, item, openTerminal, sh, viewer } from "@ossys/test-kit/e2e";
+
+// MuPDF (components/ossys-agpl/ports/mupdf), the viewer of /apps/Office/!PDF, which claims .pdf: a PDF made by `mutool create` in a
+// Terminal, double-clicked in the /home viewer, opens a window with its first page drawn (300 by 200 points at 96 dpi:
+// 400 by 267, the red square where it was put); Page Down turns the page and + zooms in, as the title says.
+test("a PDF double-clicked opens in MuPDF's viewer: its page, then the next page and a zoom", async ({ page }) => {
+  test.setTimeout(240_000);
+  await boot(page);
+  const term = await openTerminal(page);
+  await sh(page, term, "printf '%%%%MediaBox 0 0 300 200\\n%%%%Font Helv Helvetica\\n1 0 0 rg 20 20 100 60 re f\\nBT /Helv 24 Tf 20 140 Td (OSSys) Tj ET\\n' > /tmp/p.txt");
+  await sh(page, term, "mutool create -o /home/doc.pdf /tmp/p.txt /tmp/p.txt");
+  await sh(page, term, "printf '%%!PS-Adobe-3.0 EPSF-3.0\\n%%%%BoundingBox: 0 0 200 100\\n0 0 1 setrgbcolor 10 10 180 80 rectfill showpage\\n' > /home/pic.eps");
+  await term.locator(".close").click();
+  await page.locator('#iconbar .icon[data-icon-name="Files"]').click();
+  await item(viewer(page, "/home"), "doc.pdf").dblclick();
+  const win = page.locator('.window[data-kind="canvas"]').filter({ has: page.locator(".title", { hasText: /^doc\.pdf - / }) });
+  await expect(win).toBeVisible({ timeout: 60_000 });
+  await expect(win.locator(".title")).toHaveText("doc.pdf - 1/2 (96 dpi)");
+  const canvas = win.locator("canvas");
+  const rgb = (x: number, y: number) => canvas.evaluate((c, at) => [...(c as HTMLCanvasElement).getContext("2d")!.getImageData(at.x, at.y, 1, 1).data.slice(0, 3)].join(","), { x, y });
+  expect(await canvas.evaluate((c) => [(c as HTMLCanvasElement).width, (c as HTMLCanvasElement).height])).toEqual([400, 267]);
+  expect([await rgb(80, 200), await rgb(350, 30)]).toEqual(["255,0,0", "255,255,255"]);
+  await canvas.click({ position: { x: 300, y: 100 } });
+  await page.keyboard.press("PageDown");
+  await expect(win.locator(".title")).toHaveText("doc.pdf - 2/2 (96 dpi)");
+  await page.keyboard.press("+");
+  await expect(win.locator(".title")).toHaveText(/^doc\.pdf - 2\/2 \((?!96 )\d+ dpi\)$/);
+  await win.locator(".close").click();
+  await expect(win).toHaveCount(0, { timeout: 20_000 });
+  // !PDF itself, double-clicked, is an empty window saying what to drop on it (dark text across its middle, on grey).
+  await page.locator('#iconbar .icon[data-icon-name="Apps"]').click();
+  await item(viewer(page, "/apps"), "Office").dblclick();
+  await item(viewer(page, "/apps/Office"), "!PDF").dblclick();
+  const empty = page.locator('.window[data-kind="canvas"]').filter({ has: page.locator('.title:text-is("PDF")') });
+  await expect(empty).toBeVisible({ timeout: 60_000 });
+  const pane = empty.locator("canvas");
+  expect(await pane.evaluate((c) => [(c as HTMLCanvasElement).width, (c as HTMLCanvasElement).height])).toEqual([600, 400]);
+  const ink = () => pane.evaluate((c) => {
+    const d = (c as HTMLCanvasElement).getContext("2d")!.getImageData(0, 170, 600, 30).data;
+    let n = 0;
+    for (let i = 0; i < d.length; i += 4) if (d[i]! < 100) n++;
+    return n;
+  });
+  await expect.poll(ink).toBeGreaterThan(300);
+  // doc.pdf dragged from the /home viewer and dropped on it opens there (SDL_DROPFILE, from the desktop's item-drop).
+  const home = viewer(page, "/home");
+  await home.locator(".titlebar .title").click();
+  const hb = (await home.boundingBox())!, pb = (await pane.boundingBox())!;
+  const spots = [[0.5, 0.5], [0.1, 0.1], [0.9, 0.1], [0.1, 0.9], [0.9, 0.9]].map(([fx, fy]) => [pb.x + pb.width * fx!, pb.y + pb.height * fy!] as const);
+  const [dx, dy] = spots.find(([x, y]) => x < hb.x || x > hb.x + hb.width || y < hb.y || y > hb.y + hb.height)!;
+  const from = (await item(home, "doc.pdf").boundingBox())!;
+  await page.mouse.move(from.x + from.width / 2, from.y + 18);
+  await page.mouse.down();
+  await page.mouse.move(from.x + from.width / 2 + 15, from.y + 33, { steps: 3 });
+  await page.mouse.move(dx, dy, { steps: 5 });
+  await page.mouse.up();
+  const opened = page.locator('.window[data-kind="canvas"]').filter({ has: page.locator(".title", { hasText: /^doc\.pdf - 1\/2/ }) });
+  await expect(opened).toBeVisible({ timeout: 30_000 });
+  // Open on its menu (the right button, clicked) takes a path; one that cannot be opened leaves it empty again.
+  // (On a part of its canvas no viewer covers.)
+  const ob = (await opened.locator("canvas").boundingBox())!;
+  const at = await opened.locator("canvas").evaluate((c, b) => {
+    for (let y = b.y + 10; y < b.y + b.height; y += 20)
+      for (let x = b.x + 10; x < b.x + b.width; x += 20) if (document.elementFromPoint(x, y) === c) return [x, y];
+    return null;
+  }, ob);
+  await page.mouse.click(at![0]!, at![1]!, { button: "right" });
+  await page.locator('.menu .entry[data-text="Open"]').hover();
+  await page.locator(".menu input:visible").fill("/home/missing.pdf");
+  await page.keyboard.press("Enter");
+  await expect(empty).toBeVisible({ timeout: 20_000 });
+  // An EPS double-clicked in the /home viewer is made a PDF by Ghostscript (!PDF's ShowPS) and shown on a page the size of its picture.
+  await item(home, "pic.eps").dblclick();
+  const eps = page.locator('.window[data-kind="canvas"]').filter({ has: page.locator('.title:text-is("pic.pdf - 1/1 (96 dpi)")') });
+  await expect(eps).toBeVisible({ timeout: 60_000 });
+  expect(await eps.locator("canvas").evaluate((c) => [(c as HTMLCanvasElement).width, (c as HTMLCanvasElement).height])).toEqual([267, 133]);
+  await eps.locator(".close").click();
+  await expect(eps).toHaveCount(0, { timeout: 20_000 });
+});

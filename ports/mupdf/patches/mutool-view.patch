@@ -1,0 +1,25 @@
+OSSys: `mutool view`, the viewer (components/ossys-agpl/ports/mupdf/view.c), as one of mutool's commands, so that
+the library and its fonts are in one program. Only with OSSYS_VIEW defined.
+
+--- a/source/tools/mutool.c
++++ b/source/tools/mutool.c
+@@ -52,6 +52,9 @@
+ int pdfbake_main(int argc, char *argv[]);
+ int mubar_main(int argc, char *argv[]);
+ int mugrep_main(int argc, char *argv[]);
++#ifdef OSSYS_VIEW
++int muview_main(int argc, char *argv[]);
++#endif
+ 
+ int cmapdump_main(int argc, char *argv[]);
+ int pdfaudit_main(int argc, char *argv[]);
+@@ -65,6 +68,9 @@
+ 	{ murun_main, "run", "run javascript" },
+ #endif
+ 	{ mudraw_main, "draw", "convert document" },
++#ifdef OSSYS_VIEW
++	{ muview_main, "view", "view document in a window" },
++#endif
+ 	{ muconvert_main, "convert", "convert document (with simpler options)" },
+ #if FZ_ENABLE_PDF
+ 	{ pdfaudit_main, "audit", "produce usage stats from PDF files" },

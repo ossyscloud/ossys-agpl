@@ -1,0 +1,27 @@
+#!/bin/sh
+# Convert Encapsulated PostScript to PDF, the page the size of the picture (its %%BoundingBox).
+# OSSys's own (components/ossys-agpl/ports/ghostscript/eps2pdf), in the manner of Ghostscript's ps2pdf.
+
+OPTIONS=""
+while true
+do
+	case "$1" in
+	-?*) OPTIONS="$OPTIONS $1" ;;
+	*)  break ;;
+	esac
+	shift
+done
+
+if [ $# -lt 1 -o $# -gt 2 ]; then
+	echo "Usage: `basename \"$0\"` [options...] input.eps [output.pdf]" 1>&2
+	exit 1
+fi
+
+infile="$1"
+if [ $# -eq 1 ]; then
+	outfile="`basename \"$infile\" .eps`.pdf"
+else
+	outfile="$2"
+fi
+
+exec gs -P- -dSAFER -q -dNOPAUSE -dBATCH -dEPSCrop -sDEVICE=pdfwrite -sstdout=%stderr $OPTIONS "-sOutputFile=$outfile" "$infile"
