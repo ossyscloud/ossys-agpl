@@ -15,6 +15,15 @@
  * frame (SDL's ossys driver opens the canvas at the first present), so it appears with the page
  * drawn, at the page's size (at most nine tenths of the desktop: pdfapp's shrinkwrap).
  *
+ * On a dense screen (more than one of the screen's pixels to each of the desktop's: a high-density
+ * display, the browser's zoom or the desktop's own Zoom) the window is a high-density one
+ * (SDL_WINDOW_ALLOW_HIGHDPI): it is as big on the desktop as it would be otherwise, but holds that
+ * many more pixels, and the page is drawn at that many times the resolution, so its text is as
+ * sharp as the screen. pdfapp works in the window's pixels throughout; SDL's sizes and the
+ * pointer, which are in the desktop's pixels (points), are turned into them here, and the
+ * resolution shown in the title (and given with -r) is per desktop pixel, so 96 dpi is the page at
+ * its real size on any screen. The density is the screen's when the window is made.
+ *
  * With no file it is an empty window titled "PDF" saying what to drop on it. A file dropped on the
  * window (SDL_DROPFILE: the desktop's item-drop, from a Filer viewer) is opened in it in place of
  * what it showed, and so is a path typed into Open on the window's menu (the menu button; SDL's
@@ -60,6 +69,11 @@ static int have_doc;              /* a document is open (else the window is empt
 static int opening;               /* opening one from a drop or the menu: an error is not the end of the program */
 static char *wanted;              /* a file to open, dropped or typed (SDL_malloc'd) */
 static int menu_x = -1, menu_y;   /* where the menu button went down (the right one: up there without a drag shows the menu) */
+static float density = 1;         /* the window's pixels to each of the desktop's (SDL's points) */
+
+/* The desktop's pixels as the window's, and the other way. */
+static int px(float points) { return (int)(points * density + 0.5f); }
+static int pt(int pixels) { return (int)(pixels / density + 0.5f); }
 
 static void say(int ms, const char *text)
 {
@@ -142,7 +156,19 @@ void wincursor(pdfapp_t *a, int curs)
 		SDL_SetCursor(cursors[curs]);
 }
 
-void wintitle(pdfapp_t *a, char *title) { SDL_SetWindowTitle(window, title); }
+void wintitle(pdfapp_t *a, char *title)
+{
+	/* pdfapp's "(N dpi)" is per pixel of the window: shown per pixel of the desktop. */
+	char shown[512];
+	char *at = strrchr(title, '(');
+	float dpi;
+	if (density != 1 && at && sscanf(at, "(%g dpi)", &dpi) == 1)
+	{
+		snprintf(shown, sizeof shown, "%.*s(%g dpi)", (int)(at - title), title, dpi / density);
+		title = shown;
+	}
+	SDL_SetWindowTitle(window, title);
+}
 
 void winhelp(pdfapp_t *a) { fprintf(stderr, "%s\n%s", pdfapp_version(a), pdfapp_usage(a)); }
 
@@ -150,10 +176,11 @@ void winresize(pdfapp_t *a, int w, int h)
 {
 	if (w < 1 || h < 1)
 		return;
+	SDL_SetWindowSize(window, pt(w), pt(h));
+	SDL_GetWindowSizeInPixels(window, &w, &h);
+	/* (What it got: with more than one pixel to a point, the nearest whole number of points.) */
 	asked_w = w;
 	asked_h = h;
-	SDL_SetWindowSize(window, w, h);
-	SDL_GetWindowSize(window, &w, &h);
 	/* Told to pdfapp before the next frame, which places the page in the window anew. */
 	resize_w = w;
 	resize_h = h;
@@ -199,7 +226,7 @@ static void draw_text(SDL_Surface *to, const char *s, int y, int h, float size, 
 	fz_device *dev = NULL;
 	float ink[3] = { fg / 255.0f, fg / 255.0f, fg / 255.0f };
 	int w = to->w;
-	float x = 8;
+	float x = 8 * density;
 
 	fz_var(text);
 	fz_var(pix);
@@ -245,7 +272,7 @@ static void draw_text(SDL_Surface *to, const char *s, int y, int h, float size, 
 }
 
 /* The line along the top (search, messages, the page number). */
-static void draw_line(SDL_Surface *to, const char *s) { draw_text(to, s, 0, 24, 13, 0, 0xff, 0); }
+static void draw_line(SDL_Surface *to, const char *s) { draw_text(to, s, 0, px(24), 13 * density, 0, 0xff, 0); }
 
 void windrawstring(pdfapp_t *a, int x, int y, char *s)
 {
@@ -277,8 +304,8 @@ static void show(int whole)
 	{
 		/* Empty: what to do, in the middle. */
 		SDL_FillRect(to, NULL, SDL_MapRGB(to->format, 0xdd, 0xdd, 0xdd));
-		draw_text(to, "Drop a PDF, EPUB, XPS or CBZ file here", to->h / 2 - 30, 36, 18, 1, 0xdd, 0x20);
-		draw_text(to, "or type its path in Open on the menu", to->h / 2 + 6, 28, 13, 1, 0xdd, 0x60);
+		draw_text(to, "Drop a PDF, EPUB, XPS or CBZ file here", to->h / 2 - px(30), px(36), 18 * density, 1, 0xdd, 0x20);
+		draw_text(to, "or type its path in Open on the menu", to->h / 2 + px(6), px(28), 13 * density, 1, 0xdd, 0x60);
 	}
 	else if (whole)
 	{
@@ -454,6 +481,21 @@ static void want(char *path)
 		wanted = path;
 }
 
+/* A notch of the wheel. pdfapp scrolls 20 of the window's pixels a notch, or turns the page at its end:
+   with more pixels to the desktop's it scrolls as many times more, so a notch goes as far on the
+   screen, but never past the end of the page in one notch, nor turns two. (With Ctrl it zooms: once.) */
+static void wheel(int button)
+{
+	int steps = (modifiers() & 4) ? 1 : (int)(density + 0.5f);
+	for (int i = 0; i < steps; i++)
+	{
+		int page = app.pageno, x = app.panx, y = app.pany;
+		on_mouse(mouse_x, mouse_y, button, modifiers(), 1);
+		if (app.pageno != page || abs(app.panx - x) + abs(app.pany - y) < 20)
+			break;
+	}
+}
+
 static void on_event(const SDL_Event *e)
 {
 	int c = 0;
@@ -483,8 +525,8 @@ static void on_event(const SDL_Event *e)
 			closing = 1;
 		else if (e->window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e->window.event == SDL_WINDOWEVENT_RESIZED)
 		{
-			resize_w = e->window.data1;
-			resize_h = e->window.data2;
+			/* (The event gives points: pdfapp wants the window's pixels.) */
+			SDL_GetWindowSizeInPixels(window, &resize_w, &resize_h);
 			/* Resized by the user: no longer shrink-wrapped to the page. */
 			if (app.image && (resize_w != asked_w || resize_h != asked_h))
 				app.shrinkwrap = 0;
@@ -543,14 +585,14 @@ static void on_event(const SDL_Event *e)
 		break;
 	}
 	case SDL_MOUSEMOTION:
-		mouse_x = e->motion.x;
-		mouse_y = e->motion.y;
+		mouse_x = px(e->motion.x);
+		mouse_y = px(e->motion.y);
 		on_mouse(mouse_x, mouse_y, 0, modifiers(), 0);
 		break;
 	case SDL_MOUSEBUTTONDOWN:
 	case SDL_MOUSEBUTTONUP:
-		mouse_x = e->button.x;
-		mouse_y = e->button.y;
+		mouse_x = px(e->button.x);
+		mouse_y = px(e->button.y);
 		if (e->button.button <= 3)
 			on_mouse(mouse_x, mouse_y, e->button.button, modifiers(), e->type == SDL_MOUSEBUTTONDOWN ? 1 : -1);
 		/* The menu: the middle button, or the right one let go where it went down (dragged, it selects text to copy). */
@@ -563,7 +605,7 @@ static void on_event(const SDL_Event *e)
 		}
 		else if (e->button.button == 3 && menu_x >= 0)
 		{
-			if (abs(mouse_x - menu_x) < 4 && abs(mouse_y - menu_y) < 4)
+			if (abs(mouse_x - menu_x) < px(4) && abs(mouse_y - menu_y) < px(4))
 				show_menu();
 			menu_x = -1;
 		}
@@ -577,9 +619,9 @@ static void on_event(const SDL_Event *e)
 			dx = -dx;
 		}
 		for (int i = 0; i < abs(dy) && i < 10; i++)
-			on_mouse(mouse_x, mouse_y, dy > 0 ? 4 : 5, modifiers(), 1);
+			wheel(dy > 0 ? 4 : 5);
 		for (int i = 0; i < abs(dx) && i < 10; i++)
-			on_mouse(mouse_x, mouse_y, dx > 0 ? 7 : 6, modifiers(), 1);
+			wheel(dx > 0 ? 7 : 6);
 		break;
 	}
 	}
@@ -638,7 +680,7 @@ static void usage(void)
 		"usage: mutool view [options] [file [page]]\n"
 		"\t(with no file: an empty window, to drop a file on)\n"
 		"\t-p -\tpassword\n"
-		"\t-r -\tresolution (dpi; 96 when not given)\n"
+		"\t-r -\tresolution (dots to an inch of the desktop; 96 when not given)\n"
 		"\t-A -\tanti-aliasing quality in bits (0 off, 8 best)\n"
 		"\t-C -\tRRGGBB: tint colour, in hexadecimal\n"
 		"\t-I\tinvert colours\n"
@@ -696,20 +738,32 @@ int muview_main(int argc, char **argv)
 		fprintf(stderr, "mupdf: %s\n", SDL_GetError());
 		return 1;
 	}
-	SDL_DisplayMode desktop;
-	if (SDL_GetDesktopDisplayMode(0, &desktop) == 0 && desktop.w > 0 && desktop.h > 0)
-	{
-		app.scrw = desktop.w;
-		app.scrh = desktop.h;
-	}
 	/* With no file, an empty window of its own size, to drop one on. */
 	app.winw = filename ? 640 : 600;
 	app.winh = filename ? 480 : 400;
-	window = SDL_CreateWindow(filename ? "MuPDF" : "PDF", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, app.winw, app.winh, SDL_WINDOW_RESIZABLE);
+	window = SDL_CreateWindow(filename ? "MuPDF" : "PDF", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, app.winw, app.winh, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
 	if (!window)
 	{
 		fprintf(stderr, "mupdf: %s\n", SDL_GetError());
 		return 1;
+	}
+	/* Its pixels to a point (1 but on a dense screen): pdfapp has the window, the screen and the resolution in pixels. */
+	{
+		int w, h;
+		SDL_GetWindowSizeInPixels(window, &w, &h);
+		if (w > app.winw)
+		{
+			density = (float)w / app.winw;
+			app.winw = w;
+			app.winh = h;
+			resolution = fz_mini(MAXRES, (int)(resolution * density + 0.5f));
+		}
+	}
+	SDL_DisplayMode desktop;
+	if (SDL_GetDesktopDisplayMode(0, &desktop) == 0 && desktop.w > 0 && desktop.h > 0)
+	{
+		app.scrw = px(desktop.w);
+		app.scrh = px(desktop.h);
 	}
 	SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
 	cursors[ARROW] = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);

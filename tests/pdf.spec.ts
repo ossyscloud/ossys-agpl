@@ -79,3 +79,24 @@ test("a PDF double-clicked opens in MuPDF's viewer: its page, then the next page
   await eps.locator(".close").click();
   await expect(eps).toHaveCount(0, { timeout: 20_000 });
 });
+
+// On a screen with two pixels to each of the desktop's, the viewer's window is as big on the desktop but holds twice the pixels
+// each way, the page drawn at 192 dpi (shown as 96 dpi, the desktop's): its canvas is shown finer, so the text is sharp.
+test.describe("on a dense screen", () => {
+  test.use({ deviceScaleFactor: 2 });
+  test("a PDF is drawn at the screen's density, the same size on the desktop", async ({ page }) => {
+    test.setTimeout(240_000);
+    await boot(page);
+    const term = await openTerminal(page);
+    await sh(page, term, "printf '%%%%MediaBox 0 0 300 200\\n1 0 0 rg 20 20 100 60 re f\\n' > /tmp/p.txt && mutool create -o /home/doc.pdf /tmp/p.txt /tmp/p.txt");
+    await sh(page, term, "mutool view /home/doc.pdf &");
+    const win = page.locator('.window[data-kind="canvas"]').filter({ has: page.locator(".title", { hasText: /^doc\.pdf - / }) });
+    await expect(win.locator(".title")).toHaveText("doc.pdf - 1/2 (96 dpi)", { timeout: 60_000 });
+    const canvas = win.locator("canvas");
+    expect(await canvas.evaluate((c) => [(c as HTMLCanvasElement).width, (c as HTMLCanvasElement).height, c.clientWidth, c.clientHeight])).toEqual([800, 534, 400, 267]);
+    expect(await canvas.evaluate((c) => [...(c as HTMLCanvasElement).getContext("2d")!.getImageData(160, 400, 1, 1).data.slice(0, 3)].join(","))).toBe("255,0,0");
+    await canvas.click({ position: { x: 300, y: 100 } });
+    await page.keyboard.press("PageDown");
+    await expect(win.locator(".title")).toHaveText("doc.pdf - 2/2 (96 dpi)");
+  });
+});
