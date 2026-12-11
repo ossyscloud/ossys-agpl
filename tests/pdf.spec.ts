@@ -4,7 +4,7 @@ import { boot, item, openTerminal, sh, viewer } from "@ossys/test-kit/e2e";
 
 // MuPDF (components/ossys-agpl/ports/mupdf), the viewer of /apps/Office/!PDF, which claims .pdf: a PDF made by `mutool create` in a
 // Terminal, double-clicked in the /home viewer, opens a window with its first page drawn (300 by 200 points at 96 dpi:
-// 400 by 267, the red square where it was put); Page Down turns the page and + zooms in, as the title says.
+// 400 by 267, the red square where it was put); Page Down turns the page; the window made larger, the page is drawn to its width; and + zooms in, as the title says.
 test("a PDF double-clicked opens in MuPDF's viewer: its page, then the next page and a zoom", async ({ page }) => {
   test.setTimeout(240_000);
   await boot(page);
@@ -25,8 +25,20 @@ test("a PDF double-clicked opens in MuPDF's viewer: its page, then the next page
   await canvas.click({ position: { x: 300, y: 100 } });
   await page.keyboard.press("PageDown");
   await expect(win.locator(".title")).toHaveText("doc.pdf - 2/2 (96 dpi)");
+  // The window made larger: the page is drawn as wide as it (Fit width), not left with grey beside it.
+  const grip = (await win.locator(".resize").boundingBox())!;
+  await page.mouse.move(grip.x + 8, grip.y + 8);
+  await page.mouse.down();
+  await page.mouse.move(grip.x + 208, grip.y + 108, { steps: 4 });
+  await page.mouse.up();
+  const dpi = async () => Number(/\((\d+) dpi\)$/.exec((await win.locator(".title").textContent())!)?.[1]);
+  await expect.poll(dpi).toBeGreaterThan(120);
+  const wide = await canvas.evaluate((c) => (c as HTMLCanvasElement).width);
+  expect(Math.abs((await dpi()) - (96 * wide) / 400)).toBeLessThan(2);
+  expect(await rgb(wide - 3, 60)).toBe("255,255,255");
+  const fitted = await dpi();
   await page.keyboard.press("+");
-  await expect(win.locator(".title")).toHaveText(/^doc\.pdf - 2\/2 \((?!96 )\d+ dpi\)$/);
+  await expect.poll(dpi).toBeGreaterThan(fitted);
   await win.locator(".close").click();
   await expect(win).toHaveCount(0, { timeout: 20_000 });
   // !PDF itself, double-clicked, is an empty window saying what to drop on it (dark text across its middle, on grey).

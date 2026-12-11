@@ -24,6 +24,13 @@
  * resolution shown in the title (and given with -r) is per desktop pixel, so 96 dpi is the page at
  * its real size on any screen. The density is the screen's when the window is made.
  *
+ * The page fits the window: once the user has given the window a size of their own, the page is drawn
+ * as wide as the window (Fit width, the page scrolling up and down) or whole within it (Fit page),
+ * and again whenever the window's size, the page or its rotation changes, so a larger window is a
+ * larger page and not a page with grey round it. Zoom in, Zoom out and Actual size (+, - and z, and
+ * the wheel with Ctrl) choose a size that then stays whatever the window's; W and Z, or Zoom on the
+ * menu, fit it again. Until the window is resized it is the page's size, as pdfapp makes it.
+ *
  * With no file it is an empty window titled "PDF" saying what to drop on it. A file dropped on the
  * window (SDL_DROPFILE: the desktop's item-drop, from a Filer viewer) is opened in it in place of
  * what it showed, and so is a path typed into Open on the window's menu (the menu button; SDL's
@@ -69,6 +76,10 @@ static int have_doc;              /* a document is open (else the window is empt
 static int opening;               /* opening one from a drop or the menu: an error is not the end of the program */
 static char *wanted;              /* a file to open, dropped or typed (SDL_malloc'd) */
 static int menu_x = -1, menu_y;   /* where the menu button went down (the right one: up there without a drag shows the menu) */
+/* How the page is sized: as chosen (zoom), or to the window. What it was last fitted for is kept, so it is
+   fitted once for each size of window, page and rotation. */
+static enum { FIT_NONE, FIT_WIDTH, FIT_PAGE } fit = FIT_WIDTH;
+static int fit_w, fit_h, fit_page, fit_rotate;
 static float density = 1;         /* the window's pixels to each of the desktop's (SDL's points) */
 
 /* The desktop's pixels as the window's, and the other way. */
@@ -373,6 +384,34 @@ void windocopy(pdfapp_t *a)
 		SDL_SetClipboardText(utf8);
 }
 
+/* The page made to fit the window, if it is to and was not for this window, page and rotation. Not while the
+   window is still the page's own size (shrink-wrapped: pdfapp sizes the window by the page then). */
+static void fit_page_to_window(void)
+{
+	if (!have_doc || fit == FIT_NONE || app.shrinkwrap || !app.image || app.imgw < 1 || app.imgh < 1)
+		return;
+	if (fit_w == app.winw && fit_h == app.winh && fit_page == app.pageno && fit_rotate == app.rotate)
+		return;
+	fit_w = app.winw;
+	fit_h = app.winh;
+	fit_page = app.pageno;
+	fit_rotate = app.rotate;
+	if (fit == FIT_WIDTH ? app.imgw == app.winw : (app.imgw == app.winw && app.imgh <= app.winh) || (app.imgh == app.winh && app.imgw <= app.winw))
+		return;
+	if (fit == FIT_WIDTH)
+		pdfapp_autozoom_horizontal(&app);
+	else
+		pdfapp_autozoom(&app);
+}
+
+/* Fit width or Fit page chosen: the window keeps its size from now on, and the page follows it. */
+static void set_fit(int how)
+{
+	fit = how;
+	fit_w = fit_h = -1;
+	app.shrinkwrap = 0;
+}
+
 static int modifiers(void)
 {
 	SDL_Keymod m = SDL_GetModState();
@@ -403,6 +442,11 @@ static void on_key(int c, int mods)
 		dirty = 1;
 		return;
 	}
+	/* A size chosen stays; W and Z fit the page to the window from now on (pdfapp fits it this once). */
+	if (!app.issearching && (c == '+' || c == '-' || c == 'z' || c == 'H'))
+		fit = FIT_NONE;
+	if (!app.issearching && (c == 'W' || c == 'Z'))
+		set_fit(c == 'W' ? FIT_WIDTH : FIT_PAGE);
 	pdfapp_onkey(&app, c, mods);
 	if (app.issearching)
 	{
@@ -452,7 +496,7 @@ static void print_document(void)
 
 /* The window's menu: Open, with a field for a path (the desktop has no file chooser: a file is
    dropped on the window, or its path typed here), Print, and Quit. */
-enum { MENU_OPEN, MENU_OPEN_PATH, MENU_PRINT, MENU_QUIT };
+enum { MENU_OPEN, MENU_OPEN_PATH, MENU_ZOOM, MENU_ZOOM_IN, MENU_ZOOM_OUT, MENU_ACTUAL, MENU_FIT_WIDTH, MENU_FIT_PAGE, MENU_PRINT, MENU_QUIT };
 
 static void show_menu(void)
 {
@@ -466,6 +510,12 @@ static void show_menu(void)
 	SDL_OSSYS_MenuEntry entries[] = {
 		[MENU_OPEN] = { "Open", -1, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
 		[MENU_OPEN_PATH] = { "", MENU_OPEN, dir, SDL_FALSE, SDL_FALSE, SDL_FALSE },
+		[MENU_ZOOM] = { "Zoom", -1, NULL, have_doc ? SDL_FALSE : SDL_TRUE, SDL_FALSE, SDL_FALSE },
+		[MENU_ZOOM_IN] = { "Zoom in", MENU_ZOOM, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
+		[MENU_ZOOM_OUT] = { "Zoom out", MENU_ZOOM, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
+		[MENU_ACTUAL] = { "Actual size", MENU_ZOOM, NULL, SDL_FALSE, SDL_FALSE, SDL_TRUE },
+		[MENU_FIT_WIDTH] = { "Fit width", MENU_ZOOM, NULL, SDL_FALSE, fit == FIT_WIDTH ? SDL_TRUE : SDL_FALSE, SDL_FALSE },
+		[MENU_FIT_PAGE] = { "Fit page", MENU_ZOOM, NULL, SDL_FALSE, fit == FIT_PAGE ? SDL_TRUE : SDL_FALSE, SDL_FALSE },
 		[MENU_PRINT] = { "Print", -1, NULL, have_doc ? SDL_FALSE : SDL_TRUE, SDL_FALSE, SDL_FALSE },
 		[MENU_QUIT] = { "Quit", -1, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
 	};
@@ -487,6 +537,8 @@ static void want(char *path)
 static void wheel(int button)
 {
 	int steps = (modifiers() & 4) ? 1 : (int)(density + 0.5f);
+	if (modifiers() & 4)
+		fit = FIT_NONE;
 	for (int i = 0; i < steps; i++)
 	{
 		int page = app.pageno, x = app.panx, y = app.pany;
@@ -510,6 +562,15 @@ static void on_event(const SDL_Event *e)
 			closing = 1;
 		if (e->user.code == MENU_PRINT && have_doc)
 			print_document();
+		if (have_doc)
+			switch (e->user.code)
+			{
+			case MENU_ZOOM_IN: on_key('+', 0); break;
+			case MENU_ZOOM_OUT: on_key('-', 0); break;
+			case MENU_ACTUAL: on_key('z', 0); break;
+			case MENU_FIT_WIDTH: on_key('W', 0); break;
+			case MENU_FIT_PAGE: on_key('Z', 0); break;
+			}
 		return;
 	}
 	switch (e->type)
@@ -848,6 +909,7 @@ int muview_main(int argc, char **argv)
 				}
 				resize_w = resize_h = -1;
 			}
+			fit_page_to_window();
 			if (dirty)
 			{
 				show(1);
