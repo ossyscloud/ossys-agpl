@@ -4,7 +4,8 @@ import { boot, item, openTerminal, sh, viewer } from "@ossys/test-kit/e2e";
 
 // MuPDF (components/ossys-agpl/ports/mupdf), the viewer of /apps/Office/!PDF, which claims .pdf: a PDF made by `mutool create` in a
 // Terminal, double-clicked in the /home viewer, opens a window with its first page drawn (300 by 200 points at 96 dpi:
-// 400 by 267, the red square where it was put); Page Down turns the page; the window made larger, the page is drawn to its width; and + zooms in, as the title says.
+// 400 by 267, the red square where it was put, with the scroll bar's 14 beside it); the bar's thumb dragged to the bottom turns to the last page and
+// to the top back to the first; Page Down turns the page; the window made larger, the page is drawn to its width less the bar; and + zooms in, as the title says.
 test("a PDF double-clicked opens in MuPDF's viewer: its page, then the next page and a zoom", async ({ page }) => {
   test.setTimeout(240_000);
   await boot(page);
@@ -20,12 +21,23 @@ test("a PDF double-clicked opens in MuPDF's viewer: its page, then the next page
   await expect(win.locator(".title")).toHaveText("doc.pdf - 1/2 (96 dpi)");
   const canvas = win.locator("canvas");
   const rgb = (x: number, y: number) => canvas.evaluate((c, at) => [...(c as HTMLCanvasElement).getContext("2d")!.getImageData(at.x, at.y, 1, 1).data.slice(0, 3)].join(","), { x, y });
-  expect(await canvas.evaluate((c) => [(c as HTMLCanvasElement).width, (c as HTMLCanvasElement).height])).toEqual([400, 267]);
+  expect(await canvas.evaluate((c) => [(c as HTMLCanvasElement).width, (c as HTMLCanvasElement).height])).toEqual([414, 267]);
   expect([await rgb(80, 200), await rgb(350, 30)]).toEqual(["255,0,0", "255,255,255"]);
+  const box = (await canvas.boundingBox())!;
+  const drag = async (from: number, to: number) => {
+    await page.mouse.move(box.x + 407, box.y + from);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 407, box.y + to, { steps: 5 });
+    await page.mouse.up();
+  };
+  await drag(20, 266);
+  await expect(win.locator(".title")).toHaveText("doc.pdf - 2/2 (96 dpi)");
+  await drag(250, 1);
+  await expect(win.locator(".title")).toHaveText("doc.pdf - 1/2 (96 dpi)");
   await canvas.click({ position: { x: 300, y: 100 } });
   await page.keyboard.press("PageDown");
   await expect(win.locator(".title")).toHaveText("doc.pdf - 2/2 (96 dpi)");
-  // The window made larger: the page is drawn as wide as it (Fit width), not left with grey beside it.
+  // The window made larger: the page is drawn as wide as it less the bar (Fit width), not left with grey beside it.
   const grip = (await win.locator(".resize").boundingBox())!;
   await page.mouse.move(grip.x + 8, grip.y + 8);
   await page.mouse.down();
@@ -34,8 +46,8 @@ test("a PDF double-clicked opens in MuPDF's viewer: its page, then the next page
   const dpi = async () => Number(/\((\d+) dpi\)$/.exec((await win.locator(".title").textContent())!)?.[1]);
   await expect.poll(dpi).toBeGreaterThan(120);
   const wide = await canvas.evaluate((c) => (c as HTMLCanvasElement).width);
-  expect(Math.abs((await dpi()) - (96 * wide) / 400)).toBeLessThan(2);
-  expect(await rgb(wide - 3, 60)).toBe("255,255,255");
+  expect(Math.abs((await dpi()) - (96 * (wide - 14)) / 400)).toBeLessThan(2);
+  expect(await rgb(wide - 17, 60)).toBe("255,255,255");
   const fitted = await dpi();
   await page.keyboard.press("+");
   await expect.poll(dpi).toBeGreaterThan(fitted);
@@ -93,7 +105,8 @@ test("a PDF double-clicked opens in MuPDF's viewer: its page, then the next page
 });
 
 // On a screen with two pixels to each of the desktop's, the viewer's window is as big on the desktop but holds twice the pixels
-// each way, the page drawn at 192 dpi (shown as 96 dpi, the desktop's): its canvas is shown finer, so the text is sharp.
+// each way, the page drawn at 192 dpi (shown as 96 dpi, the desktop's): its canvas is shown finer, so the text is sharp. The scroll bar is as wide
+// on the desktop (28 of the window's pixels).
 test.describe("on a dense screen", () => {
   test.use({ deviceScaleFactor: 2 });
   test("a PDF is drawn at the screen's density, the same size on the desktop", async ({ page }) => {
@@ -105,7 +118,7 @@ test.describe("on a dense screen", () => {
     const win = page.locator('.window[data-kind="canvas"]').filter({ has: page.locator(".title", { hasText: /^doc\.pdf - / }) });
     await expect(win.locator(".title")).toHaveText("doc.pdf - 1/2 (96 dpi)", { timeout: 60_000 });
     const canvas = win.locator("canvas");
-    expect(await canvas.evaluate((c) => [(c as HTMLCanvasElement).width, (c as HTMLCanvasElement).height, c.clientWidth, c.clientHeight])).toEqual([800, 534, 400, 267]);
+    expect(await canvas.evaluate((c) => [(c as HTMLCanvasElement).width, (c as HTMLCanvasElement).height, c.clientWidth, c.clientHeight])).toEqual([828, 534, 414, 267]);
     expect(await canvas.evaluate((c) => [...(c as HTMLCanvasElement).getContext("2d")!.getImageData(160, 400, 1, 1).data.slice(0, 3)].join(","))).toBe("255,0,0");
     await canvas.click({ position: { x: 300, y: 100 } });
     await page.keyboard.press("PageDown");

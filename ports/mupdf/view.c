@@ -31,6 +31,17 @@
  * the wheel with Ctrl) choose a size that then stays whatever the window's; W and Z, or Zoom on the
  * menu, fit it again. Until the window is resized it is the page's size, as pdfapp makes it.
  *
+ * While the whole document cannot be seen (more than one page, or the one page taller than the
+ * window) a scroll bar at the window's right stands for the whole of it, first page to last: the
+ * thumb is where the window is in the document (the pages before this one and how far down this
+ * one it is) and as long as the share of it the window shows. Dragging the thumb, or pressing in
+ * the trough, turns to the page that place falls in and scrolls within it. pdfapp is told the
+ * window is narrower by the bar (its width, 14 of the desktop's pixels, is taken from the page
+ * area, so a fit leaves nothing under it, and a window still the page's size grows by it). Within
+ * the page a drag scrolls at once; to another page, only the thumb and the page number follow the
+ * pointer until it rests (60 ms, or 200 ms while it keeps moving), so pages are not drawn for
+ * every movement.
+ *
  * With no file it is an empty window titled "PDF" saying what to drop on it. A file dropped on the
  * window (SDL_DROPFILE: the desktop's item-drop, from a Filer viewer) is opened in it in place of
  * what it showed, and so is a path typed into Open on the window's menu (the menu button; SDL's
@@ -85,6 +96,17 @@ static float density = 1;         /* the window's pixels to each of the desktop'
 /* The desktop's pixels as the window's, and the other way. */
 static int px(float points) { return (int)(points * density + 0.5f); }
 static int pt(int pixels) { return (int)(pixels / density + 0.5f); }
+
+/* The scroll bar: its width while shown (else 0; pdfapp's window, app.winw, is the window less it), the
+   buttons that went down on it (their release is the bar's, not pdfapp's), and a drag of its thumb: the
+   thumb's length and top, where the pointer holds it, the share of a page the window showed when it
+   began, the page it began on, and the place in the document it stands for (pages, from 0). A page to
+   turn to is turned to at turn_at. */
+static int bar, bar_buttons, bar_redraw;
+static int dragging, drag_len, drag_top, drag_grab, drag_from;
+static double drag_vis, drag_pos;
+static int turn_pending;
+static Uint32 turn_at, turn_since;
 
 static void say(int ms, const char *text)
 {
@@ -187,7 +209,10 @@ void winresize(pdfapp_t *a, int w, int h)
 {
 	if (w < 1 || h < 1)
 		return;
-	SDL_SetWindowSize(window, pt(w), pt(h));
+	/* (The page's size, asked for by a window shrink-wrapped to it: and the scroll bar's beside it, if the
+	   document is more than this one page or the page is taller than the window.) */
+	bar = a->image && a->pagecount > 0 && (a->pagecount > 1 || a->imgh > h) ? px(14) : 0;
+	SDL_SetWindowSize(window, pt(w + bar), pt(h));
 	SDL_GetWindowSizeInPixels(window, &w, &h);
 	/* (What it got: with more than one pixel to a point, the nearest whole number of points.) */
 	asked_w = w;
@@ -297,6 +322,8 @@ static void draw_status(SDL_Surface *to)
 	char line[sizeof app.search + 64];
 	if (app.issearching)
 		fz_snprintf(line, sizeof line, "%s: %s", app.searchdir < 0 ? "Search back" : "Search", app.search);
+	else if (dragging)
+		fz_snprintf(line, sizeof line, "Page %d of %d", fz_clampi((int)drag_pos + 1, 1, app.pagecount), app.pagecount);
 	else if (message_until && message[0])
 		fz_strlcpy(line, message, sizeof line);
 	else if (showing_page)
@@ -304,6 +331,53 @@ static void draw_status(SDL_Surface *to)
 	else
 		return;
 	draw_line(to, line);
+}
+
+/* Where the window is in the document, in pages from the start of the first, and the share of a page it
+   shows (a whole one when the page fits in it). */
+static double view_vis(void) { return app.imgh > app.winh ? (double)app.winh / app.imgh : 1; }
+static double view_pos(void) { return app.pageno - 1 + (app.imgh > app.winh ? (double)-app.pany / app.imgh : 0); }
+
+/* The thumb's length for that share, and its top for a place: the trough is the whole document, the thumb
+   at the top for the first page's top and at the bottom for the last page's end. */
+static int thumb_len(double vis)
+{
+	int l = (int)(app.winh * vis / fz_maxi(app.pagecount, 1) + 0.5);
+	return fz_clampi(l, fz_mini(px(20), app.winh), app.winh);
+}
+
+static int thumb_top(double pos, double vis, int len)
+{
+	double range = app.pagecount - vis;
+	if (range <= 0 || app.winh <= len)
+		return 0;
+	return fz_clampi((int)((app.winh - len) * pos / range + 0.5), 0, app.winh - len);
+}
+
+static void draw_bar(SDL_Surface *to)
+{
+	if (!bar)
+		return;
+	double vis = view_vis();
+	int len = dragging ? drag_len : thumb_len(vis);
+	int top = dragging ? drag_top : thumb_top(view_pos(), vis, len);
+	SDL_Rect trough = { app.winw, 0, bar, to->h }, edge = { app.winw, 0, fz_maxi(1, px(1)), to->h };
+	SDL_Rect thumb = { app.winw + px(3), top + px(2), bar - px(5), len - px(4) };
+	SDL_FillRect(to, &trough, SDL_MapRGB(to->format, 0xe4, 0xe4, 0xe4));
+	SDL_FillRect(to, &edge, SDL_MapRGB(to->format, 0xb4, 0xb4, 0xb4));
+	SDL_FillRect(to, &thumb, SDL_MapRGB(to->format, 0x8c, 0x8c, 0x8c));
+}
+
+/* Only the bar shown anew (and the line along the top, which gives the page a drag is at): no page drawn. */
+static void show_bar(void)
+{
+	SDL_Surface *to = SDL_GetWindowSurface(window);
+	if (!to || !bar)
+		return;
+	SDL_Rect rects[2] = { { app.winw, 0, bar, to->h }, { 0, 0, to->w, fz_mini(px(24), to->h) } };
+	draw_status(to);
+	draw_bar(to);
+	SDL_UpdateWindowSurfaceRects(window, rects, 2);
 }
 
 static void show(int whole)
@@ -366,6 +440,7 @@ static void show(int whole)
 		}
 	}
 	draw_status(to);
+	draw_bar(to);
 	SDL_UpdateWindowSurface(window);
 }
 
@@ -410,6 +485,135 @@ static void set_fit(int how)
 	fit = how;
 	fit_w = fit_h = -1;
 	app.shrinkwrap = 0;
+}
+
+/* The bar is wanted while the whole document cannot be seen. (A single page drawn as wide as the window that
+   fits only without the bar keeps it: else the page, wider without it, would no longer fit, and so on.) */
+static int needs_bar(void)
+{
+	if (!have_doc || !app.image || app.pagecount < 1)
+		return 0;
+	if (app.pagecount > 1 || app.imgh > app.winh)
+		return 1;
+	return bar && fit == FIT_WIDTH && !app.shrinkwrap && (long long)app.imgh * (app.winw + bar) > (long long)app.winh * app.winw;
+}
+
+/* The bar shown or taken away: the page area is the window less it, and a window still the page's own
+   size grows or shrinks by it. */
+static void update_bar(void)
+{
+	int want = needs_bar() ? px(14) : 0, full = app.winw + bar, h = app.winh;
+	if (want == bar)
+		return;
+	dirty = 1;
+	if (!have_doc)
+	{
+		app.winw = full;
+		bar = 0;
+		return;
+	}
+	if (app.shrinkwrap)
+	{
+		SDL_SetWindowSize(window, pt(app.winw + want), pt(app.winh));
+		SDL_GetWindowSizeInPixels(window, &full, &h);
+		asked_w = full;
+		asked_h = h;
+	}
+	bar = want;
+	pdfapp_onresize(&app, full - bar, h);
+	fit_page_to_window();
+}
+
+/* Scrolled within the page shown to a place in the document (as far as the page goes). */
+static void pan_to(double pos)
+{
+	if (app.imgh <= app.winh)
+		return;
+	int y = fz_clampi(-(int)((pos - (app.pageno - 1)) * app.imgh + 0.5), app.winh - app.imgh, 0);
+	if (y != app.pany)
+	{
+		app.pany = y;
+		dirty = 1;
+	}
+}
+
+/* The page a drag stands at turned to (drawn), and scrolled to its place on it. */
+static void turn_to_drag(void)
+{
+	turn_pending = 0;
+	int page = fz_clampi((int)drag_pos + 1, 1, app.pagecount);
+	if (page != app.pageno)
+	{
+		app.pageno = page;
+		app.pany = 0;
+		pdfapp_reloadpage(&app);
+	}
+	pan_to(drag_pos);
+}
+
+/* The thumb dragged to y (the pointer's): within the page shown it scrolls now; to another page, only the
+   bar and the page number follow until the pointer rests. */
+static void bar_drag(int y)
+{
+	Uint32 now = SDL_GetTicks();
+	double range = app.pagecount - drag_vis;
+	drag_top = fz_clampi(y - drag_grab, 0, fz_maxi(0, app.winh - drag_len));
+	drag_pos = range > 0 && app.winh > drag_len ? range * drag_top / (app.winh - drag_len) : 0;
+	if (fz_clampi((int)drag_pos + 1, 1, app.pagecount) == app.pageno)
+	{
+		turn_pending = 0;
+		pan_to(drag_pos);
+	}
+	else
+	{
+		if (!turn_pending)
+			turn_since = now;
+		turn_pending = 1;
+		turn_at = now + 60;
+		if (SDL_TICKS_PASSED(turn_at, turn_since + 200))
+			turn_at = turn_since + 200;
+	}
+	bar_redraw = 1;
+}
+
+/* A press on the bar: on the thumb it takes hold of it where it is; in the trough the thumb's middle goes to the pointer. */
+static void bar_press(int y)
+{
+	advance_scheduled = 0;
+	if (just_copied)
+	{
+		just_copied = 0;
+		dirty = 1;
+	}
+	drag_vis = view_vis();
+	drag_len = thumb_len(drag_vis);
+	int top = thumb_top(view_pos(), drag_vis, drag_len);
+	drag_grab = y >= top && y < top + drag_len ? y - top : drag_len / 2;
+	drag_from = app.pageno;
+	dragging = 1;
+	bar_drag(y);
+}
+
+/* Let go: the page it stands at is shown, and the page it began on is kept in pdfapp's history (t goes back to it). */
+static void bar_release(void)
+{
+	if (!dragging)
+		return;
+	turn_to_drag();
+	dragging = 0;
+	if (app.pageno != drag_from)
+	{
+		if (app.histlen + 1 == (int)nelem(app.hist))
+		{
+			memmove(app.hist, app.hist + 1, sizeof(int) * (nelem(app.hist) - 1));
+			app.histlen--;
+		}
+		app.hist[app.histlen++] = drag_from;
+		showing_page = 1;
+		message[0] = 0;
+		message_until = SDL_GetTicks() + 1500;
+	}
+	dirty = 1;
 }
 
 static int modifiers(void)
@@ -648,14 +852,34 @@ static void on_event(const SDL_Event *e)
 	case SDL_MOUSEMOTION:
 		mouse_x = px(e->motion.x);
 		mouse_y = px(e->motion.y);
-		on_mouse(mouse_x, mouse_y, 0, modifiers(), 0);
+		if (dragging)
+			bar_drag(mouse_y);
+		else
+			on_mouse(mouse_x, mouse_y, 0, modifiers(), 0);
 		break;
 	case SDL_MOUSEBUTTONDOWN:
 	case SDL_MOUSEBUTTONUP:
 		mouse_x = px(e->button.x);
 		mouse_y = px(e->button.y);
 		if (e->button.button <= 3)
-			on_mouse(mouse_x, mouse_y, e->button.button, modifiers(), e->type == SDL_MOUSEBUTTONDOWN ? 1 : -1);
+		{
+			/* A press on the bar, and its release, are the bar's: pdfapp (selection, links) never sees them. */
+			int b = 1 << e->button.button;
+			if (e->type == SDL_MOUSEBUTTONDOWN && bar && have_doc && mouse_x >= app.winw)
+			{
+				bar_buttons |= b;
+				if (e->button.button == 1)
+					bar_press(mouse_y);
+			}
+			else if (e->type == SDL_MOUSEBUTTONUP && (bar_buttons & b))
+			{
+				bar_buttons &= ~b;
+				if (e->button.button == 1)
+					bar_release();
+			}
+			else
+				on_mouse(mouse_x, mouse_y, e->button.button, modifiers(), e->type == SDL_MOUSEBUTTONDOWN ? 1 : -1);
+		}
 		/* The menu: the middle button, or the right one let go where it went down (dragged, it selects text to copy). */
 		if (e->button.button == 2 && e->type == SDL_MOUSEBUTTONDOWN)
 			show_menu();
@@ -713,7 +937,7 @@ static void open_file(const char *path)
 	app.issearching = app.iscopying = app.ispanning = 0;
 	app.search[0] = 0;
 	app.hit_count = 0;
-	just_copied = showing_page = advance_scheduled = 0;
+	just_copied = showing_page = advance_scheduled = dragging = turn_pending = 0;
 	message_until = 0;
 	opening = 1;
 	fz_try(ctx)
@@ -869,6 +1093,12 @@ int muview_main(int argc, char **argv)
 					if (timeout < 0 || t < timeout)
 						timeout = t;
 				}
+				if (turn_pending || bar_redraw)
+				{
+					int t = bar_redraw || SDL_TICKS_PASSED(now, turn_at) ? 0 : (int)(turn_at - now);
+					if (timeout < 0 || t < timeout)
+						timeout = t;
+				}
 			}
 			got = timeout < 0 ? SDL_WaitEvent(&e) : SDL_WaitEventTimeout(&e, timeout);
 			if (got)
@@ -897,30 +1127,38 @@ int muview_main(int argc, char **argv)
 				advance_scheduled = 0;
 				on_key(' ', 0);
 			}
+			if (turn_pending && have_doc && SDL_TICKS_PASSED(now, turn_at))
+				turn_to_drag();
 			if (resize_w >= 0)
 			{
 				if (have_doc)
-					pdfapp_onresize(&app, resize_w, resize_h);
-				else if (resize_w != app.winw || resize_h != app.winh)
+					pdfapp_onresize(&app, resize_w - bar, resize_h);
+				else if (resize_w - bar != app.winw || resize_h != app.winh)
 				{
-					app.winw = resize_w;
+					app.winw = resize_w - bar;
 					app.winh = resize_h;
 					dirty = 1;
 				}
 				resize_w = resize_h = -1;
 			}
 			fit_page_to_window();
+			update_bar();
 			if (dirty)
 			{
 				show(1);
-				dirty = dirty_search = 0;
+				dirty = dirty_search = bar_redraw = 0;
 				if (have_doc)
 					pdfapp_postblit(&app);
 			}
 			else if (dirty_search)
 			{
-				dirty_search = 0;
+				dirty_search = bar_redraw = 0;
 				show(0);
+			}
+			else if (bar_redraw)
+			{
+				bar_redraw = 0;
+				show_bar();
 			}
 		}
 		pdfapp_close(&app);
