@@ -22,5 +22,6 @@
     "tests/checkpoint.test.ts",
     "tests/pdf.spec.ts",
     "tests/tools.test.ts"
-  ]
+  ],
+  "tested-with": "a1dccebd95f986f0542644cdb3c3f7338f278a3b"
 }
