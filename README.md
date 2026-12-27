@@ -10,6 +10,18 @@ OSSys's own files here (the recipes, the scripts, the applications and the tests
 Optional: an image built without it simply has none of its applications. It
 builds on the base.
 
+## !PDF
+
+`/apps/Office/!PDF` runs `mutool view`: MuPDF's viewer core (`platform/x11/pdfapp.c`, unchanged) under a front end
+written for OSSys, `ports/mupdf/view.c`. It shows PDF, XPS, EPUB, FictionBook and comic-book files, and PostScript
+through Ghostscript. A PDF can be annotated: text is selected by dragging across it with Shift held (or with the menu
+button), Highlight on the menu (Ctrl-H) highlights it, Add note on the menu puts a note where the menu was opened, and
+over a highlight or a note the menu has its text and Remove. Save (Ctrl-S) and Save as write the annotations into the
+PDF itself, as standard annotations other readers show, by an incremental save (appended to the file as it was) where
+MuPDF can make one. New annotations carry no author and no date. A removed annotation is no longer on its page, but an
+incremental save keeps the file's earlier bytes, so its text can still be found in the file: `mutool clean -g in.pdf
+out.pdf` writes a copy without them.
+
 ## How it is built
 
 `pnpm ports`, in the base, runs the recipes `component.json` lists under
@@ -42,7 +54,7 @@ and `pnpm check:full` always, in both browsers. The base's own tests do not
 assume this component. The recipes' own tests (`ports/<name>/test/run.ts`) are
 run by hand with node, as each says. `component.json`'s `tests` lists them all.
 
-Here: `tests/pdf.spec.ts` (!PDF, MuPDF's viewer); `tests/tools.test.ts` (Ghostscript with qpdf and lpr), `tests/checkpoint.test.ts` (the PDF viewer frozen and thawed); `ports/mupdf/test/run.ts`.
+Here: `tests/pdf.spec.ts` (!PDF, MuPDF's viewer: a document opened, paged and zoomed; a PDF highlighted and given a note, saved into the file); `tests/tools.test.ts` (Ghostscript with qpdf and lpr), `tests/checkpoint.test.ts` (the PDF viewer frozen and thawed); `ports/mupdf/test/run.ts`.
 
 ## Corresponding source
 

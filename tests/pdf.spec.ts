@@ -106,6 +106,100 @@ test("a PDF double-clicked opens in MuPDF's viewer: its page, then the next page
   await expect(eps).toHaveCount(0, { timeout: 20_000 });
 });
 
+// Annotations, saved into the PDF itself: text selected (select dragged with Shift held) and highlighted with Ctrl-H, a note
+// added from the menu where the menu button went down, and Save; the file then holds a Highlight annotation with its quad
+// points and a Text annotation with the note's text and no author, appended to the file as it was (an incremental save: a
+// second %%EOF); opened again it shows both, and the note's text is in the menu over it; the highlight removed, closing asks,
+// and Save there writes the file with the highlight no longer among the page's annotations (its object stays in the file, as
+// everything does through an incremental save).
+test("a PDF is highlighted and given a note, which are saved into the file", async ({ page }) => {
+  test.setTimeout(240_000);
+  await boot(page);
+  const term = await openTerminal(page);
+  await sh(page, term, "printf '%%%%MediaBox 0 0 300 200\\n%%%%Font Helv Helvetica\\n1 0 0 rg 20 20 100 60 re f\\nBT /Helv 24 Tf 20 140 Td (OSSys) Tj ET\\n' > /tmp/p.txt");
+  await sh(page, term, "mutool create -o /home/doc.pdf /tmp/p.txt /tmp/p.txt");
+  const win = page.locator('.window[data-kind="canvas"]').filter({ has: page.locator(".title", { hasText: /^doc\.pdf / }) });
+  const title = win.locator(".title");
+  const canvas = win.locator("canvas");
+  // How many pixels of a part of the canvas are the highlight's yellow, and how many are not white.
+  const count = (x: number, y: number, w: number, h: number, yellow: boolean) => canvas.evaluate((c, a) => {
+    const d = (c as HTMLCanvasElement).getContext("2d")!.getImageData(a.x, a.y, a.w, a.h).data;
+    let n = 0;
+    for (let i = 0; i < d.length; i += 4) if (a.yellow ? d[i]! > 200 && d[i + 1]! > 200 && d[i + 2]! < 120 : d[i]! + d[i + 1]! + d[i + 2]! < 720) n++;
+    return n;
+  }, { x, y, w, h, yellow });
+  const highlighted = () => count(0, 60, 400, 1, true), noted = () => count(300, 150, 27, 27, false);
+  let box = { x: 0, y: 0 };
+  const open = async () => {
+    await sh(page, term, "mutool view /home/doc.pdf &");
+    await expect(title).toHaveText("doc.pdf - 1/2 (96 dpi)", { timeout: 60_000 });
+    // (Waited for: the title is there before the page is drawn.)
+    await expect.poll(() => count(80, 200, 1, 1, false)).toBe(1);
+    box = (await canvas.boundingBox())!;
+  };
+  const menu = (x: number, y: number) => page.mouse.click(box.x + x, box.y + y, { button: "right" });
+  // What the file holds, from a Terminal once the viewer has gone: its annotation objects (mutool's own listing), which of them the
+  // first page has (their numbers), and how many times the file ends.
+  const saved = async () => {
+    await expect(win).toHaveCount(0, { timeout: 20_000 });
+    await term.locator(".titlebar .title").click();
+    const annots = (await sh(page, term, "mutool show /home/doc.pdf grep | grep -a /Type/Annot")).split("\n");
+    const on = [...(await sh(page, term, "mutool show /home/doc.pdf pages/1/Annots")).matchAll(/(\d+) 0 R/g)].map((m) => m[1]);
+    const one = (kind: string) => annots.find((l) => l.includes(`/Subtype/${kind}/`) && on.includes(/^\d+/.exec(l)?.[0]));
+    return { all: annots.join("\n"), highlight: one("Highlight"), note: one("Text"), ends: Number((await sh(page, term, "grep -ac %%EOF /home/doc.pdf")).trim()) };
+  };
+
+  await open();
+  expect(await highlighted()).toBe(0);
+  // (A click first: the window has the keyboard, so it hears Shift go down.)
+  await canvas.click({ position: { x: 300, y: 100 } });
+  await page.keyboard.down("Shift");
+  await page.mouse.move(box.x + 15, box.y + 45);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 160, box.y + 95, { steps: 5 });
+  await page.mouse.up();
+  await page.keyboard.up("Shift");
+  await page.keyboard.press("Control+h");
+  await expect.poll(highlighted).toBeGreaterThan(40);
+  await expect(title).toHaveText("doc.pdf * - 1/2 (96 dpi)");
+  expect(await noted()).toBe(0);
+  await menu(300, 150);
+  await page.locator('.menu .entry[data-text="Add note"]').hover();
+  await page.locator(".menu input:visible").fill("Check this");
+  await page.keyboard.press("Enter");
+  await expect.poll(noted).toBeGreaterThan(40);
+  await menu(350, 230);
+  await page.locator('.menu .entry[data-text="Save"]').click();
+  await expect(title).toHaveText("doc.pdf - 1/2 (96 dpi)");
+  await win.locator(".close").click();
+  let file = await saved();
+  expect(file.highlight).toMatch(/\/QuadPoints\[[\d. -]+\]/);
+  expect(file.note).toMatch(/\/Contents\(Check ?this\)/);
+  // (No author, and no date: nothing of who made them or when.)
+  expect(file.all).not.toMatch(/\/(T|M|CreationDate) ?[(<]/);
+  expect(file.ends).toBe(2);
+
+  // Opened again, both are drawn; over the note the menu has its text, and over the highlight Remove highlight.
+  await open();
+  await expect.poll(async () => [(await highlighted()) > 40, (await noted()) > 40]).toEqual([true, true]);
+  await menu(310, 160);
+  await page.locator('.menu .entry[data-text="Note"]').hover();
+  await expect(page.locator(".menu input:visible")).toHaveValue("Check this");
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".menu")).toHaveCount(0);
+  await menu(60, 60);
+  await page.locator('.menu .entry[data-text="Remove highlight"]').click();
+  await expect.poll(highlighted).toBe(0);
+  await expect(title).toHaveText("doc.pdf * - 1/2 (96 dpi)");
+  // Closing asks, with a menu; Save there saves and closes.
+  await win.locator(".close").click();
+  await page.locator('.menu .entry[data-text="Save"]').click();
+  file = await saved();
+  expect(file.highlight).toBeUndefined();
+  expect(file.note).toMatch(/\/Contents\(Check ?this\)/);
+  expect(file.ends).toBe(3);
+});
+
 // On a screen with two pixels to each of the desktop's, the viewer's window is as big on the desktop but holds twice the pixels
 // each way, the page drawn at 192 dpi (shown as 96 dpi, the desktop's): its canvas is shown finer, so the text is sharp. The scroll bar is as wide
 // on the desktop (28 of the window's pixels).

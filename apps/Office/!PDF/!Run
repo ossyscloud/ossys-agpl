@@ -3,4 +3,6 @@
 # /usr/share/doc/mupdf), in a window of its own with the document's first page. Of the plain form:
 # whoever runs it starts the program itself, with no shell. Keys: F1 lists them;
 # Page Up and Down, space and b turn pages, + and - zoom, the arrows and the wheel scroll, / searches.
+# Annotations (a PDF): Shift and select dragged selects text, Ctrl-H highlights it, Add note is on the menu,
+# Ctrl-S saves them into the file.
 exec /usr/bin/mutool view "$@"
