@@ -22,7 +22,8 @@ test("a PDF double-clicked opens in MuPDF's viewer: its page, then the next page
   const canvas = win.locator("canvas");
   const rgb = (x: number, y: number) => canvas.evaluate((c, at) => [...(c as HTMLCanvasElement).getContext("2d")!.getImageData(at.x, at.y, 1, 1).data.slice(0, 3)].join(","), { x, y });
   expect(await canvas.evaluate((c) => [(c as HTMLCanvasElement).width, (c as HTMLCanvasElement).height])).toEqual([414, 267]);
-  expect([await rgb(80, 200), await rgb(350, 30)]).toEqual(["255,0,0", "255,255,255"]);
+  // (Waited for, as after the zoom below: the title and the canvas's size are there before the page is drawn.)
+  await expect.poll(async () => [await rgb(80, 200), await rgb(350, 30)]).toEqual(["255,0,0", "255,255,255"]);
   const box = (await canvas.boundingBox())!;
   const drag = async (from: number, to: number) => {
     await page.mouse.move(box.x + 407, box.y + from);
@@ -47,7 +48,8 @@ test("a PDF double-clicked opens in MuPDF's viewer: its page, then the next page
   await expect.poll(dpi).toBeGreaterThan(120);
   const wide = await canvas.evaluate((c) => (c as HTMLCanvasElement).width);
   expect(Math.abs((await dpi()) - (96 * (wide - 14)) / 400)).toBeLessThan(2);
-  expect(await rgb(wide - 17, 60)).toBe("255,255,255");
+  // (Waited for: the title says the new scale before the page is drawn at it, and the canvas, sized anew, is empty until then.)
+  await expect.poll(() => rgb(wide - 17, 60)).toBe("255,255,255");
   const fitted = await dpi();
   await page.keyboard.press("+");
   await expect.poll(dpi).toBeGreaterThan(fitted);
