@@ -18,7 +18,7 @@ through Ghostscript. A PDF can be annotated: text is selected by dragging across
 button), Highlight on the menu (Ctrl-H) highlights it, Add note on the menu puts a note where the menu was opened, and
 over a highlight or a note the menu has its text and Remove. Save (Ctrl-S) and Save as write the annotations into the
 PDF itself, as standard annotations other readers show, by an incremental save (appended to the file as it was) where
-MuPDF can make one. New annotations carry no author and no date. A removed annotation is no longer on its page, but an
+MuPDF can make one. New annotations carry no author and no date. A PDF's own JavaScript is never run: the viewer's core is compiled so that it does not turn it on. A removed annotation is no longer on its page, but an
 incremental save keeps the file's earlier bytes, so its text can still be found in the file: `mutool clean -g in.pdf
 out.pdf` writes a copy without them.
 
@@ -54,7 +54,7 @@ and `pnpm check:full` always, in both browsers. The base's own tests do not
 assume this component. The recipes' own tests (`ports/<name>/test/run.ts`) are
 run by hand with node, as each says. `component.json`'s `tests` lists them all.
 
-Here: `tests/pdf.spec.ts` (!PDF, MuPDF's viewer: a document opened, paged and zoomed; a PDF highlighted and given a note, saved into the file); `tests/tools.test.ts` (Ghostscript with qpdf and lpr), `tests/checkpoint.test.ts` (the PDF viewer frozen and thawed); `ports/mupdf/test/run.ts`.
+Here: `tests/pdf.spec.ts` (!PDF, MuPDF's viewer: a document opened, paged and zoomed; a PDF highlighted and given a note, saved into the file; a PDF's JavaScript not run); `tests/tools.test.ts` (Ghostscript with qpdf and lpr), `tests/checkpoint.test.ts` (the PDF viewer frozen and thawed); `ports/mupdf/test/run.ts`.
 
 ## Corresponding source
 

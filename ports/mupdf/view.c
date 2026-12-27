@@ -55,7 +55,7 @@
  * Highlight annotation of it, a quad for each line. Add note on the menu makes a Text annotation (a
  * sticky note) where the menu button went down, with the text typed there. Over a highlight or a
  * note, the menu has its text to change (Note) and Remove; a click on one shows its text along the
- * top. A new annotation has no author and no date. The text is only ever text: it is stored as the
+ * top. A new annotation has no author and no date. A PDF's own JavaScript is never run (muview_no_js). The text is only ever text: it is stored as the
  * annotation's Contents and drawn here in the line along the top.
  * Save (Ctrl-S) writes them into the file itself: where MuPDF can, as an incremental save, appended
  * to the file as it was (nothing of the original is rewritten, so a signature in it still covers
@@ -119,6 +119,7 @@ static const char *annot_why = "";
 static int have_sel, sel_page;
 static fz_rect sel;
 static int shift_select;          /* select went down with Shift: pdfapp is told the selecting button */
+static int shift_held;            /* Shift, as its own key events say, in their order among the mouse's */
 static int click_x = -1, click_y; /* where select went down (let go there, it is a click: a note says its text) */
 /* The menu last shown, and for the window's own: the page it was shown on, whether its place is on the page,
    that place, the annotation there (its number among the page's, or -1) and its text as the menu showed it. */
@@ -158,6 +159,10 @@ static void say(int ms, const char *text)
 }
 
 void winwarn(pdfapp_t *a, char *s) { say(4000, s); }
+
+/* What pdfapp calls where MuPDF's own viewer turns a PDF's JavaScript on (the recipe compiles pdfapp.c with
+   -Dpdf_enable_js=muview_no_js): nothing, so no script of a document's is ever run here. */
+void muview_no_js(fz_context *ctx, pdf_document *doc) {}
 
 /* The page's own units to the pixmap's pixels, as pdfapp has it. */
 static fz_matrix view_ctm(void) { return fz_transform_page(app.page_bbox, app.resolution, app.rotate); }
@@ -1297,12 +1302,21 @@ static void on_event(const SDL_Event *e)
 		}
 		else if (e->window.event == SDL_WINDOWEVENT_EXPOSED)
 			dirty = 1;
+		else if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+			shift_held = 0;
+		break;
+	case SDL_KEYUP:
+		if (e->key.keysym.sym == SDLK_LSHIFT || e->key.keysym.sym == SDLK_RSHIFT)
+			shift_held = 0;
 		break;
 	case SDL_KEYDOWN:
 	{
 		SDL_Keycode k = e->key.keysym.sym;
 		/* (The modifiers as the key went down: by now, with several events waiting, Ctrl may be up again.) */
 		int mods = mods_of(e->key.keysym.mod);
+		/* (Shift as the events have it: with several waiting, SDL's own state may already have it up again when select goes down.) */
+		if (k == SDLK_LSHIFT || k == SDLK_RSHIFT)
+			shift_held = 1;
 		if ((mods & 4) && k == SDLK_c)
 		{
 			windocopy(&app);
@@ -1375,7 +1389,7 @@ static void on_event(const SDL_Event *e)
 			int b = 1 << e->button.button, button = e->button.button, down = e->type == SDL_MOUSEBUTTONDOWN;
 			/* Select with Shift held selects text, as the menu button dragged does: pdfapp's selecting button, till it is let go. */
 			if (button == 1 && down)
-				shift_select = (modifiers() & 1) != 0;
+				shift_select = shift_held || (modifiers() & 1) != 0;
 			if (button == 1 && shift_select)
 				button = 3;
 			if (e->type == SDL_MOUSEBUTTONDOWN && bar && have_doc && mouse_x >= app.winw)

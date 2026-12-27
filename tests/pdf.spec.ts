@@ -200,6 +200,27 @@ test("a PDF is highlighted and given a note, which are saved into the file", asy
   expect(file.ends).toBe(3);
 });
 
+// A PDF's own JavaScript is not run: one with a document-level script and an open action that each write to the console (put
+// in with `mutool run`) opens, its page drawn, with nothing written (MuPDF's console is the program's standard error, and
+// the document-level script wrote there when the viewer still ran scripts).
+test("a PDF's JavaScript is not run", async ({ page }) => {
+  test.setTimeout(240_000);
+  await boot(page);
+  const term = await openTerminal(page);
+  await sh(page, term, "printf '%%%%MediaBox 0 0 300 200\\n1 0 0 rg 20 20 100 60 re f\\n' > /tmp/p.txt && mutool create -o /tmp/plain.pdf /tmp/p.txt");
+  await sh(page, term, `echo 'var d = new PDFDocument("/tmp/plain.pdf"), js = function () { return d.addObject({ S: "JavaScript", JS: d.newString("console.println(1234 * 2)") }); }, r = d.getTrailer().Root; r.Names = { JavaScript: { Names: [d.newString("a"), js()] } }; r.OpenAction = js(); d.save("/home/js.pdf");' > /tmp/js.js`);
+  expect(await sh(page, term, "mutool run /tmp/js.js; mutool show /home/js.pdf grep | grep -ac console.println")).toMatch(/^2\s*$/);
+  await sh(page, term, "mutool view /home/js.pdf 2> /tmp/said.txt &");
+  const win = page.locator('.window[data-kind="canvas"]').filter({ has: page.locator(".title", { hasText: /^js\.pdf - / }) });
+  await expect(win.locator(".title")).toHaveText("js.pdf - 1/1 (96 dpi)", { timeout: 60_000 });
+  // (The page drawn, its red square: the document is open, and its scripts would have run.)
+  await expect.poll(() => win.locator("canvas").evaluate((c) => [...(c as HTMLCanvasElement).getContext("2d")!.getImageData(80, 200, 1, 1).data.slice(0, 3)].join(","))).toBe("255,0,0");
+  await win.locator(".close").click();
+  await expect(win).toHaveCount(0, { timeout: 20_000 });
+  await term.locator(".titlebar .title").click();
+  expect(await sh(page, term, "grep -c 2468 /tmp/said.txt")).toMatch(/^0\s/);
+});
+
 // On a screen with two pixels to each of the desktop's, the viewer's window is as big on the desktop but holds twice the pixels
 // each way, the page drawn at 192 dpi (shown as 96 dpi, the desktop's): its canvas is shown finer, so the text is sharp. The scroll bar is as wide
 // on the desktop (28 of the window's pixels).
