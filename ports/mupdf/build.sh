@@ -62,10 +62,12 @@ objects=()
 for t in "${tools[@]}"; do objects+=("build/ossys/source/tools/$t.o"); done
 for f in source/tools/pdf*.c; do objects+=("build/ossys/${f%.c}.o"); done
 quietly "$src/make.log" nice make -j"${MUPDF_JOBS:-8}" "${flags[@]}" libs libmupdf-threads build/ossys/libmupdf-pkcs7.a "${objects[@]}"
-# The viewer's core, unchanged but for one name: where it turns a PDF's own JavaScript on (pdf_enable_js, which runs
+# The viewer's core, unchanged but for two names: where it turns a PDF's own JavaScript on (pdf_enable_js, which runs
 # the document's scripts as it opens) it calls view.c's muview_no_js, which does nothing. A PDF is untrusted input, and
 # the viewer has no forms for scripts to work on. (The library keeps the function: `mutool run` has it.)
-flags[${#flags[@]}-1]+=" -Dpdf_enable_js=muview_no_js"
+# And one more: whether a document needs a password it asks of view.c's muview_needs_password, which has a document opened
+# again after a save read with the key it was read with, so that no password is kept for it.
+flags[${#flags[@]}-1]+=" -Dpdf_enable_js=muview_no_js -Dfz_needs_password=muview_needs_password"
 quietly "$src/make-pdfapp.log" nice make "${flags[@]}" build/ossys/platform/x11/pdfapp.o
 objects+=(build/ossys/platform/x11/pdfapp.o)
 
@@ -105,7 +107,8 @@ here). You may have the complete source of this program:
                     \`view\` to mutool; ossys/view.c, the viewer's front end, with textbox.c and
                     textbox.h, the box a note is typed in (SDL 2; the viewer's
                     core, platform/x11/pdfapp.c, is compiled with -Dpdf_enable_js=muview_no_js,
-                    so that it runs no JavaScript of a document's), and
+                    so that it runs no JavaScript of a document's, and with
+                    -Dfz_needs_password=muview_needs_password), and
                     ossys/sjlj.c, setjmp and longjmp on WebAssembly exceptions, compiled and
                     linked into it. All are copied here, and are in OSSys's source tree:
                     components/ossys-agpl/ports/mupdf, with the recipe that builds the program (build.sh),

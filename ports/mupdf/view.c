@@ -114,8 +114,7 @@ static Uint32 message_until;      /* when the message (or the page number) is ta
 static int showing_page;
 static Uint32 advance_at;
 static int advance_scheduled;
-static char *password;
-static int password_given;
+static char *password, *spent;    /* -p's, until it has been tried; and then, until it is wiped */
 static int have_doc;              /* a document is open (else the window is empty, waiting for one) */
 static int opening;               /* opening one from a drop or the menu: an error is not the end of the program */
 static char *wanted;              /* a file to open, dropped or typed (SDL_malloc'd) */
@@ -155,15 +154,26 @@ static int shift_held;            /* Shift, as its own key events say, in their 
 static Uint32 scroll_at;          /* selecting past the window's edge scrolls the page then */
 /* The menu last shown, and for the window's own: the page it was shown on, whether its place is on the page, that place,
    and the annotation there (its number among the page's, or -1). */
-static enum { MENU_WINDOW, MENU_ASK, MENU_BOX } menu_shown;
+static enum { MENU_WINDOW, MENU_ASK, MENU_SIGNATURE, MENU_BOX } menu_shown;
 static int menu_page, menu_on_page, menu_annot;
 static fz_point menu_point;
 /* The window is to close (asked first if something is not saved); what the question was about, and the file
-   to open once it is answered. A document being opened again after a save has its password again. */
+   to open once it is answered. */
 static int close_wanted;
 static enum { THEN_NOTHING, THEN_CLOSE, THEN_OPEN } then;
 static char *held;
-static int reloading;
+/* The password asked for of a document that needs one: a line typed over the empty window (pw_key), shown as dots. It is
+   kept nowhere else, and wiped as soon as it has been tried; what a document opened again after a save is read with is the
+   key MuPDF made of it (keep_key). */
+static struct
+{
+	int on;                     /* asked for now */
+	int ready, tried, wrong;    /* typed, to be handed to pdfapp; the one tried was not it */
+	int first;                  /* the program was started for this document: with no password it ends */
+	int n;
+	char typed[256], path[PATH_MAX];
+} pw;
+static pdf_crypt *kept_key;
 
 /* The desktop's pixels as the window's, and the other way. */
 static int px(float points) { return (int)(points * density + 0.5f); }
@@ -201,7 +211,7 @@ static fz_matrix view_ctm(void) { return fz_transform_page(app.page_bbox, app.re
 void winerror(pdfapp_t *a, char *s)
 {
 	/* (pdfapp calls this from its handlers; a file opened from the window is given up, not the program.) */
-	if (opening)
+	if (opening || pw.on)
 		fz_throw(a->ctx, FZ_ERROR_GENERIC, "%s", s);
 	fprintf(stderr, "mupdf: %s\n", s);
 	exit(1);
@@ -216,19 +226,55 @@ void winalert(pdfapp_t *a, pdf_alert_event *alert)
 
 void winprint(pdfapp_t *a) { say(3000, "Printing is not available."); }
 
+static void wipe(void *p, size_t n)
+{
+	for (volatile char *c = p; n; n--)
+		*c++ = 0;
+}
+
+/* What MuPDF's own functions left of the password on the stack below here. */
+static __attribute__((noinline)) void wipe_stack(void)
+{
+	char below[48 << 10];
+	wipe(below, sizeof below);
+}
+
+/* A password for pdfapp, which is opening a document: the one typed or -p's, once; else NULL, which has pdfapp give the
+   document up, and it is asked for in the window (the program's own loop, so nothing waits in here). */
 char *winpassword(pdfapp_t *a, char *filename)
 {
-	/* Only the one given with -p, once: there is no box to type one into. */
-	if (reloading)
-		return reloading++ == 1 ? password : NULL;
-	if (opening)
-		return NULL;
-	if (password_given++ || !password)
+	char *given = pw.ready ? pw.typed : password;
+	if (given)
 	{
-		fprintf(stderr, "mupdf: %s needs a password (give it with -p)\n", filename);
-		return NULL;
+		if (!pw.ready)
+			spent = password, password = NULL;
+		pw.ready = 0;
+		pw.tried = 1;
+		return given;
 	}
-	return password;
+	pw.on = 1;
+	pw.wrong = pw.tried;
+	if (filename != pw.path)
+		fz_strlcpy(pw.path, filename, sizeof pw.path);
+	return NULL;
+}
+
+/* What pdfapp asks of a document it opened (the recipe compiles pdfapp.c with -Dfz_needs_password=muview_needs_password):
+   whether it needs a password. Not one opened again that has the encryption it had: it is read with the key kept. */
+int muview_needs_password(fz_context *ctx, fz_document *doc)
+{
+	pdf_document *pdf = pdf_specifics(ctx, doc);
+	pdf_crypt *key = kept_key;
+	kept_key = NULL;
+	if (key && pdf && pdf->crypt && !memcmp(pdf_crypt_owner_password(ctx, key), pdf_crypt_owner_password(ctx, pdf->crypt), 32)
+		&& !memcmp(pdf_crypt_user_password(ctx, key), pdf_crypt_user_password(ctx, pdf->crypt), 32))
+	{
+		pdf_drop_crypt(ctx, pdf->crypt);
+		pdf->crypt = key;
+		return 0;
+	}
+	pdf_drop_crypt(ctx, key);
+	return fz_needs_password(ctx, doc);
 }
 
 char *wintextinput(pdfapp_t *a, char *inittext, int retry) { return NULL; }
@@ -566,12 +612,41 @@ static void show_bar(void)
 
 static void draw_annotating(SDL_Surface *to);
 
+/* The password asked for: whose, a box with a dot for each character typed (the last of them, if they do not all fit), and
+   what the keys do. */
+static void draw_password(SDL_Surface *to)
+{
+	char text[PATH_MAX + 64];
+	int w = fz_mini(px(280), to->w - px(16)), h = px(30), step = px(12), r = px(3), dots = 0, most = (w - px(24)) / step;
+	SDL_Rect edge = { (to->w - w) / 2, to->h / 2 - h / 2, w, h }, in = { edge.x + px(1), edge.y + px(1), w - px(2), h - px(2) };
+	for (int i = 0; i < pw.n; i++)
+		dots += (pw.typed[i] & 0xc0) != 0x80;
+	dots = fz_mini(dots, fz_maxi(most, 0));
+	SDL_FillRect(to, NULL, SDL_MapRGB(to->format, 0xdd, 0xdd, 0xdd));
+	fz_snprintf(text, sizeof text, "%s needs its password", fz_basename(pw.path));
+	draw_text(to, text, edge.y - px(40), px(32), 15 * density, 1, 0xdd, 0x20);
+	SDL_FillRect(to, &edge, SDL_MapRGB(to->format, 0x80, 0x78, 0x50));
+	SDL_FillRect(to, &in, SDL_MapRGB(to->format, 0xff, 0xfc, 0xe8));
+	for (int i = 0; i < dots; i++)
+		for (int y = -r; y <= r; y++)
+		{
+			int half = (int)SDL_sqrtf(r * r - y * y + 0.5f);
+			SDL_Rect row = { edge.x + px(12) + i * step + r - half, edge.y + h / 2 + y, 2 * half + 1, 1 };
+			SDL_FillRect(to, &row, SDL_MapRGB(to->format, 0x20, 0x20, 0x20));
+		}
+	SDL_Rect caret = { edge.x + px(12) + dots * step, edge.y + px(6), px(1), h - px(12) };
+	SDL_FillRect(to, &caret, SDL_MapRGB(to->format, 0xc0, 0, 0));
+	draw_text(to, pw.wrong && !pw.n ? "That is not its password: type it again" : "Return opens it, Escape closes it", edge.y + h + px(8), px(28), 13 * density, 1, 0xdd, pw.wrong && !pw.n ? 0x00 : 0x60);
+}
+
 static void show(int whole)
 {
 	SDL_Surface *to = SDL_GetWindowSurface(window);
 	if (!to)
 		return;
-	if (whole && !have_doc)
+	if (whole && pw.on)
+		draw_password(to);
+	else if (whole && !have_doc)
 	{
 		/* Empty: what to do, in the middle. */
 		SDL_FillRect(to, NULL, SDL_MapRGB(to->format, 0xdd, 0xdd, 0xdd));
@@ -817,6 +892,9 @@ static void bar_release(void)
 static int mods_of(int m) { return (m & KMOD_SHIFT ? 1 : 0) | (m & KMOD_CTRL ? 4 : 0) | (m & KMOD_ALT ? 8 : 0); }
 static int modifiers(void) { return mods_of(SDL_GetModState()); }
 
+static void keep_key(void);
+static int open_doc(const char *path, int again);
+
 static void on_key(int c, int mods)
 {
 	if (!have_doc)
@@ -836,6 +914,15 @@ static void on_key(int c, int mods)
 	if (!app.issearching && c == 'r' && changed)
 	{
 		say(4000, "The annotations are not saved: save them, or close the file, first");
+		return;
+	}
+	if (!app.issearching && c == 'r' && have_doc)
+	{
+		char path[PATH_MAX];
+		fz_strlcpy(path, app.docpath, sizeof path);
+		keep_key();
+		pdfapp_close(&app);
+		open_doc(path, 1);
 		return;
 	}
 	/* P shows the page number for two seconds. */
@@ -920,10 +1007,12 @@ static void print_document(void)
 
 static pdf_document *the_pdf(void) { return have_doc && app.doc ? pdf_specifics(app.ctx, app.doc) : NULL; }
 
+static int signature_agreed;      /* a save may break the document's signature: that was asked */
+
 /* A document was opened: whether it takes annotations. */
 static void opened(void)
 {
-	changed = have_sel = told = unwritable = 0;
+	changed = have_sel = told = unwritable = signature_agreed = 0;
 	grab = GRAB_NONE;
 	marks_stale = 1;
 	annot_ok = 0;
@@ -1782,6 +1871,58 @@ static void draw_annotating(SDL_Surface *to)
 		draw_box(to);
 }
 
+/* Whether a save would break a signature in the document. An incremental one changes nothing a signature covers; but a
+   document can be certified so that only less than annotating may follow (DocMDP: 1 nothing, 2 filling in forms, which is
+   what it is when it does not say; 3 annotating too), and a file MuPDF repaired is written anew. */
+static int breaks_signature(pdf_document *pdf, int incremental)
+{
+	fz_context *ctx = app.ctx;
+	int breaks = 0;
+	fz_try(ctx)
+	{
+		pdf_obj *root = pdf_dict_get(ctx, pdf_trailer(ctx, pdf), PDF_NAME(Root));
+		pdf_obj *certified = pdf_dict_getp(ctx, root, "Perms/DocMDP/Reference");
+		for (int i = 0; i < pdf_array_len(ctx, certified); i++)
+		{
+			pdf_obj *allowed = pdf_dict_getp(ctx, pdf_array_get(ctx, certified, i), "TransformParams/P");
+			breaks |= !allowed || pdf_to_int(ctx, allowed) < 3;
+		}
+		if (!incremental && (certified || (pdf_to_int(ctx, pdf_dict_getp(ctx, root, "AcroForm/SigFlags")) & 1)))
+			breaks = 1;
+	}
+	fz_catch(ctx)
+		fz_ignore_error(ctx);
+	return breaks;
+}
+
+/* A save that would is asked about first; what was to follow it (the window closing, another file) waits. */
+static char *signature_to;
+static int signature_then;
+
+static void ask_signature(const char *to)
+{
+	static const SDL_OSSYS_MenuEntry entries[] = {
+		{ "Save anyway", -1, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
+		{ "Cancel", -1, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
+	};
+	SDL_free(signature_to);
+	signature_to = to ? SDL_strdup(to) : NULL;
+	menu_shown = MENU_SIGNATURE;
+	say(12000, "This PDF is signed: saving the annotations into it makes its signature invalid");
+	if (SDL_OSSYS_ShowMenu("Signed", entries, SDL_arraysize(entries)) != 0)
+		say(4000, SDL_GetError());
+}
+
+/* The key the document is read with, taken from it as it is closed, to open it again with (muview_needs_password). */
+static void keep_key(void)
+{
+	pdf_document *pdf = the_pdf();
+	pdf_drop_crypt(app.ctx, kept_key);
+	kept_key = pdf ? pdf->crypt : NULL;
+	if (pdf)
+		pdf->crypt = NULL;
+}
+
 /* Save (to NULL: the file itself) or Save as. An incremental save where MuPDF can make one: into the file
    itself it is appended there; to another name the file as it was is copied beside that name, appended to,
    and renamed. Where it cannot (a file MuPDF repaired), the whole document is written beside the name and
@@ -1812,6 +1953,11 @@ static int save(const char *to)
 		return 1;
 	}
 	opts.do_incremental = pdf_can_be_saved_incrementally(ctx, pdf);
+	if (changed && !signature_agreed && breaks_signature(pdf, opts.do_incremental))
+	{
+		ask_signature(to);
+		return 0;
+	}
 	in_place = same && opts.do_incremental;
 	fz_snprintf(part, sizeof part, "%s.part", path);
 	opening = 1; /* (errors are said along the top, not printed) */
@@ -1838,23 +1984,11 @@ static int save(const char *to)
 	}
 	if (ok)
 	{
+		keep_key();
 		pdfapp_close(&app);
 		have_doc = changed = 0;
-		reloading = 1;
-		fz_try(ctx)
-		{
-			pdfapp_open(&app, path, 1);
-			have_doc = 1;
+		if (open_doc(path, 1))
 			say(3000, "Saved");
-		}
-		fz_catch(ctx)
-		{
-			say_caught("Saved, but it cannot be opened again");
-			pdfapp_close(&app);
-			SDL_SetWindowTitle(window, "PDF");
-		}
-		reloading = 0;
-		opened();
 	}
 	opening = 0;
 	dirty = 1;
@@ -1895,18 +2029,9 @@ static void ask(int what)
 
 static void want(char *path);
 
-/* The question's answer. */
-static void answered(int answer, const char *path)
+/* What was to be done once the document was saved, or not wanted. */
+static void follow_answer(int what)
 {
-	int what = then;
-	then = THEN_NOTHING;
-	message_until = 1;
-	if (!unwritable && answer > ASK_SAVE)
-		answer++;
-	if (answer == ASK_SAVE || (answer == ASK_SAVE_PATH && path && path[0]) ? !save(answer == ASK_SAVE ? NULL : path) : answer != ASK_DISCARD)
-		what = THEN_NOTHING;
-	else
-		changed = 0;
 	if (what == THEN_CLOSE)
 		closing = 1;
 	else if (what == THEN_OPEN && held)
@@ -1916,6 +2041,37 @@ static void answered(int answer, const char *path)
 	}
 	SDL_free(held);
 	held = NULL;
+}
+
+/* The question's answer. */
+static void answered(int answer, const char *path)
+{
+	int what = then;
+	then = THEN_NOTHING;
+	message_until = 1;
+	signature_then = what;
+	if (!unwritable && answer > ASK_SAVE)
+		answer++;
+	if (answer == ASK_SAVE || (answer == ASK_SAVE_PATH && path && path[0]) ? !save(answer == ASK_SAVE ? NULL : path) : answer != ASK_DISCARD)
+		what = THEN_NOTHING;
+	else
+		changed = 0;
+	if (menu_shown == MENU_SIGNATURE)
+		return; /* (a second question: what this one was about waits for that) */
+	signature_then = THEN_NOTHING;
+	follow_answer(what);
+}
+
+/* Whether to break the signature. */
+static void answered_signature(int answer)
+{
+	int what = signature_then;
+	signature_then = THEN_NOTHING;
+	message_until = 1;
+	signature_agreed = answer == 0;
+	if (!signature_agreed || !save(signature_to))
+		what = THEN_NOTHING;
+	follow_answer(what);
 }
 
 /* The window's menu: Open, with a field for a path (the desktop has no file chooser: a file is
@@ -2086,6 +2242,74 @@ static void fine_wheel(float dx, float dy)
 	}
 }
 
+/* ---- A password asked for ---- */
+
+/* It has been tried, or is not wanted: nothing of it is kept. */
+static void pw_tried(void)
+{
+	wipe(pw.typed, sizeof pw.typed);
+	pw.n = pw.ready = 0;
+	if (spent)
+		wipe(spent, strlen(spent));
+	spent = NULL;
+	wipe_stack();
+}
+
+/* Typed or pasted: what is on one line. */
+static void pw_type(const char *text)
+{
+	for (; *text && *text != '\n' && *text != '\r'; text++)
+		if (pw.n < (int)sizeof pw.typed - 1)
+			pw.typed[pw.n++] = *text;
+	pw.typed[pw.n] = 0;
+	dirty = 1;
+}
+
+static void pw_key(SDL_Keycode k, int mods)
+{
+	if (k == SDLK_RETURN || k == SDLK_KP_ENTER)
+	{
+		pw.ready = 1;
+		if (open_doc(pw.path, 0))
+			pw.first = 0;
+	}
+	else if (k == SDLK_ESCAPE)
+	{
+		pw_tried();
+		pw.on = 0;
+		closing = pw.first;
+	}
+	else if (k == SDLK_BACKSPACE)
+	{
+		/* (A character, or with Ctrl all of it.) */
+		do
+			if (pw.n)
+				pw.n--;
+		while (pw.n && ((mods & 4) || (pw.typed[pw.n] & 0xc0) == 0x80));
+		wipe(pw.typed + pw.n, sizeof pw.typed - pw.n);
+	}
+	else if (k == SDLK_v && (mods & 4))
+	{
+		char *text = SDL_GetClipboardText();
+		if (text)
+		{
+			pw_type(text);
+			wipe(text, strlen(text));
+		}
+		SDL_free(text);
+	}
+	dirty = 1;
+}
+
+/* The wait for an event while some of a password has been typed. It is not in mutool.freeze, so that the program is not
+   frozen for a suspended session with it: it is started again instead, and asks again. */
+static __attribute__((noinline)) int pw_wait(SDL_Event *e, int timeout)
+{
+	int got = SDL_WaitEventTimeout(e, timeout);
+	__asm__ volatile ("" : : "r" (e) : "memory"); /* (so that the call above is not the function's last, and it stays) */
+	return got;
+}
+
 static void on_event(const SDL_Event *e)
 {
 	int c = 0;
@@ -2094,8 +2318,16 @@ static void on_event(const SDL_Event *e)
 		char *text = e->user.data1;
 		if (menu_shown == MENU_ASK)
 		{
+			menu_shown = MENU_WINDOW;
 			answered(e->user.code, text);
 			SDL_free(text);
+			return;
+		}
+		if (menu_shown == MENU_SIGNATURE)
+		{
+			SDL_free(text);
+			menu_shown = MENU_WINDOW;
+			answered_signature(e->user.code);
 			return;
 		}
 		if (menu_shown == MENU_BOX)
@@ -2188,6 +2420,11 @@ static void on_event(const SDL_Event *e)
 		/* (Shift as the events have it: with several waiting, SDL's own state may already have it up again when select goes down.) */
 		if (k == SDLK_LSHIFT || k == SDLK_RSHIFT)
 			shift_held = 1;
+		if (pw.on)
+		{
+			pw_key(k, mods);
+			break;
+		}
 		if (box.tb)
 		{
 			box_key(k, mods);
@@ -2244,6 +2481,11 @@ static void on_event(const SDL_Event *e)
 	{
 		/* Typed characters, one byte at a time (pdfapp's search text is UTF-8; its commands are ASCII). */
 		int mods = modifiers() & ~1;
+		if (pw.on)
+		{
+			pw_type(e->text.text);
+			break;
+		}
 		if (box.tb)
 		{
 			box_type(e->text.text);
@@ -2352,31 +2594,23 @@ static void on_warning(void *user, const char *text) { say(4000, text); }
    window: the line along the top says what failed. */
 static void on_error(void *user, const char *text)
 {
-	if (!opening)
+	if (!opening && !pw.on)
 		fprintf(stderr, "error: %s\n", text);
 }
 
-/* A file dropped on the window, or typed into Open: in place of what was shown. */
-static void open_file(const char *path)
+/* A document opened (`again`: after a save, or for r, at the page it was at), nothing being open: 1 if it was. If not, the
+   window is empty and says why; or it needs a password, which is asked for. The one tried is wiped in either case. */
+static int open_doc(const char *path, int again)
 {
 	fz_context *ctx = app.ctx;
 	char name[PATH_MAX];
 	fz_strlcpy(name, path, sizeof name);
-	box_close(0);
-	if (have_doc)
-		pdfapp_close(&app);
 	have_doc = 0;
-	app.pageno = 1;
-	app.resolution = app.default_resolution;
-	app.issearching = app.iscopying = app.ispanning = 0;
-	app.search[0] = 0;
-	app.hit_count = 0;
-	have_sel = changed = showing_page = advance_scheduled = dragging = turn_pending = 0;
-	message_until = 0;
+	pw.on = pw.tried = 0;
 	opening = 1;
 	fz_try(ctx)
 	{
-		pdfapp_open(&app, name, 0);
+		pdfapp_open(&app, name, again);
 		have_doc = 1;
 	}
 	fz_always(ctx)
@@ -2388,10 +2622,34 @@ static void open_file(const char *path)
 		pdfapp_close(&app);
 		SDL_SetWindowTitle(window, "PDF");
 		fz_snprintf(text, sizeof text, "Cannot open %s", fz_basename(name));
-		say(6000, text);
+		if (pw.on)
+			message_until = 0;
+		else
+			say(6000, text);
 	}
+	pw_tried();
 	opened();
 	dirty = 1;
+	return have_doc;
+}
+
+/* A file dropped on the window, or typed into Open: in place of what was shown. */
+static void open_file(const char *path)
+{
+	char name[PATH_MAX];
+	fz_strlcpy(name, path, sizeof name);
+	box_close(0);
+	if (have_doc)
+		pdfapp_close(&app);
+	app.pageno = 1;
+	app.resolution = app.default_resolution;
+	app.issearching = app.iscopying = app.ispanning = 0;
+	app.search[0] = 0;
+	app.hit_count = 0;
+	have_sel = showing_page = advance_scheduled = dragging = turn_pending = 0;
+	message_until = 0;
+	pw.first = pw.ready = 0;
+	open_doc(name, 0);
 }
 
 static void usage(void)
@@ -2399,7 +2657,7 @@ static void usage(void)
 	fprintf(stderr,
 		"usage: mutool view [options] [file [page]]\n"
 		"\t(with no file: an empty window, to drop a file on)\n"
-		"\t-p -\tpassword\n"
+		"\t-p -\tpassword (without it, one a PDF needs is asked for)\n"
 		"\t-r -\tresolution (dots to an inch of the desktop; 96 when not given)\n"
 		"\t-A -\tanti-aliasing quality in bits (0 off, 8 best)\n"
 		"\t-C -\tRRGGBB: tint colour, in hexadecimal\n"
@@ -2513,8 +2771,24 @@ int muview_main(int argc, char **argv)
 			pdfapp_load_profile(&app, profile);
 		if (filename)
 		{
-			pdfapp_open(&app, filename, 0);
-			have_doc = 1;
+			pw.first = 1;
+			fz_try(ctx)
+			{
+				pdfapp_open(&app, filename, 0);
+				have_doc = 1;
+			}
+			fz_catch(ctx)
+			{
+				/* (With no password the program carries on, to ask for it.) */
+				if (!pw.on)
+					fz_rethrow(ctx);
+				fz_ignore_error(ctx);
+				pdfapp_close(&app);
+				SDL_SetWindowTitle(window, "PDF");
+				message_until = 0;
+				dirty = 1;
+			}
+			pw_tried();
 			opened();
 		}
 		else
@@ -2548,7 +2822,7 @@ int muview_main(int argc, char **argv)
 						timeout = t;
 				}
 			}
-			got = timeout < 0 ? SDL_WaitEvent(&e) : SDL_WaitEventTimeout(&e, timeout);
+			got = pw.on && pw.n ? pw_wait(&e, timeout) : timeout < 0 ? SDL_WaitEvent(&e) : SDL_WaitEventTimeout(&e, timeout);
 			if (got)
 				do
 					on_event(&e);

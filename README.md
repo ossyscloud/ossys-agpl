@@ -19,7 +19,7 @@ for a comment; a double click adds a note; a click on a note, or on a highlight 
 note is dragged to where it should be. With Shift held a drag only selects, to copy. The menu has the same, with Undo and
 Redo, Remove and five colours; on a touch screen a finger held still first and then moved highlights. Save (Ctrl-S) and Save as write the annotations into the
 PDF itself, as standard annotations other readers show, by an incremental save (appended to the file as it was) where
-MuPDF can make one. New annotations carry no author and no date. A PDF's own JavaScript is never run: the viewer's core is compiled so that it does not turn it on. A removed annotation is no longer on its page, but an
+MuPDF can make one. New annotations carry no author and no date. A PDF that needs a password asks for it, and stays encrypted when saved; a save that would break a signature is asked about first. A PDF's own JavaScript is never run: the viewer's core is compiled so that it does not turn it on. A removed annotation is no longer on its page, but an
 incremental save keeps the file's earlier bytes, so its text can still be found in the file: `mutool clean -g in.pdf
 out.pdf` writes a copy without them.
 
@@ -55,7 +55,7 @@ and `pnpm check:full` always, in both browsers. The base's own tests do not
 assume this component. The recipes' own tests (`ports/<name>/test/run.ts`) are
 run by hand with node, as each says. `component.json`'s `tests` lists them all.
 
-Here: `tests/pdf.spec.ts` (!PDF, MuPDF's viewer: a document opened, paged and zoomed; a PDF highlighted by dragging and given a comment and a note, the note moved, undone and redone, saved into the file; a PDF's JavaScript not run); `tests/tools.test.ts` (Ghostscript with qpdf and lpr), `tests/checkpoint.test.ts` (the PDF viewer frozen and thawed); `ports/mupdf/test/run.ts`.
+Here: `tests/pdf.spec.ts` (!PDF, MuPDF's viewer: a document opened, paged and zoomed; a PDF highlighted by dragging and given a comment and a note, the note moved, undone and redone, saved into the file; one that needs a password; a PDF's JavaScript not run); `tests/tools.test.ts` (Ghostscript with qpdf and lpr), `tests/checkpoint.test.ts` (the PDF viewer frozen and thawed); `ports/mupdf/test/run.ts`.
 
 ## Corresponding source
 

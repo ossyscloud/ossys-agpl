@@ -223,6 +223,61 @@ test("a PDF is highlighted and given a note, which are saved into the file", asy
   expect(file.ends).toBe(3);
 });
 
+// A PDF that needs a password asks for it in the window, one dot a character: a wrong one is asked for again, the right one
+// opens it. Highlighted and saved it opens again by itself, and in the file it is still encrypted: qpdf reads it with the
+// password alone, and finds the annotation. Escape, asked again, closes it.
+test("a PDF that needs a password asks for it, and stays encrypted when it is annotated and saved", async ({ page }) => {
+  test.setTimeout(240_000);
+  await boot(page);
+  const term = await openTerminal(page);
+  await sh(page, term, "printf '%%%%MediaBox 0 0 300 200\\n%%%%Font Helv Helvetica\\nBT /Helv 24 Tf 20 140 Td (OSSys) Tj ET\\n' > /tmp/p.txt && mutool create -o /tmp/p.pdf /tmp/p.txt");
+  await sh(page, term, "qpdf --encrypt --user-password=open-it --owner-password=own-it --bits=256 -- /tmp/p.pdf /home/locked.pdf");
+  await sh(page, term, "mutool view /home/locked.pdf 2> /tmp/said.txt &");
+  const windows = page.locator('.window[data-kind="canvas"]');
+  const asking = windows.filter({ has: page.locator('.title:text-is("PDF")') });
+  // Dark pixels in the field: five to a dot at least, and none but the caret's red when it is empty.
+  const dark = () => asking.locator("canvas").evaluate((c) => {
+    const w = (c as HTMLCanvasElement).width, h = (c as HTMLCanvasElement).height, d = (c as HTMLCanvasElement).getContext("2d")!.getImageData(w / 2 - 135, h / 2 - 10, 270, 20).data;
+    let n = 0;
+    for (let i = 0; i < d.length; i += 4) if (d[i]! < 64) n++;
+    return n;
+  });
+  await expect(asking).toBeVisible({ timeout: 60_000 });
+  await page.keyboard.type("wrong");
+  await expect.poll(dark).toBeGreaterThan(25);
+  await page.keyboard.press("Enter");
+  await expect.poll(dark).toBe(0);
+  await page.keyboard.type("open-it");
+  await page.keyboard.press("Enter");
+  const win = windows.filter({ has: page.locator(".title", { hasText: /^locked\.pdf / }) });
+  const title = win.locator(".title");
+  await expect(title).toHaveText("locked.pdf - 1/1 (96 dpi)", { timeout: 20_000 });
+  const box = (await win.locator("canvas").boundingBox())!;
+  await page.mouse.move(box.x + 30, box.y + 70);
+  // (Waited for: the pointer is the text's once the page is drawn.)
+  await expect(async () => {
+    await page.mouse.move(box.x + 32, box.y + 70);
+    await page.mouse.move(box.x + 30, box.y + 70);
+    expect(await win.locator("canvas").evaluate((c) => getComputedStyle(c).cursor)).toBe("text");
+  }).toPass({ timeout: 20_000 });
+  await page.mouse.down();
+  await page.mouse.move(box.x + 105, box.y + 72, { steps: 5 });
+  await page.mouse.up();
+  await expect(title).toHaveText("locked.pdf * - 1/1 (96 dpi)");
+  await page.keyboard.press("Control+s");
+  await expect(title).toHaveText("locked.pdf - 1/1 (96 dpi)");
+  await win.locator(".close").click();
+  await expect(win).toHaveCount(0, { timeout: 20_000 });
+  await term.locator(".titlebar .title").click();
+  expect(await sh(page, term, "qpdf --check /home/locked.pdf 2>&1")).toContain("invalid password");
+  expect(await sh(page, term, "qpdf --password=open-it --check /home/locked.pdf && qpdf --password=open-it --decrypt --qdf /home/locked.pdf - | grep -ac /Highlight")).toMatch(/No syntax or stream encoding errors[^]*\n1\s*$/);
+  expect(await sh(page, term, "grep -c . /tmp/said.txt")).toMatch(/^0\s/);
+  await sh(page, term, "mutool view /home/locked.pdf &");
+  await expect(asking).toBeVisible({ timeout: 60_000 });
+  await page.keyboard.press("Escape");
+  await expect(windows).toHaveCount(0, { timeout: 20_000 });
+});
+
 // A PDF's own JavaScript is not run: one with a document-level script and an open action that each write to the console (put
 // in with `mutool run`) opens, its page drawn, with nothing written (MuPDF's console is the program's standard error, and
 // the document-level script wrote there when the viewer still ran scripts).
