@@ -236,7 +236,8 @@ test.describe("on a dense screen", () => {
     await expect(win.locator(".title")).toHaveText("doc.pdf - 1/2 (96 dpi)", { timeout: 60_000 });
     const canvas = win.locator("canvas");
     expect(await canvas.evaluate((c) => [(c as HTMLCanvasElement).width, (c as HTMLCanvasElement).height, c.clientWidth, c.clientHeight])).toEqual([828, 534, 414, 267]);
-    expect(await canvas.evaluate((c) => [...(c as HTMLCanvasElement).getContext("2d")!.getImageData(160, 400, 1, 1).data.slice(0, 3)].join(","))).toBe("255,0,0");
+    // (Waited for, as above: the canvas has its size before the page is drawn.)
+    await expect.poll(() => canvas.evaluate((c) => [...(c as HTMLCanvasElement).getContext("2d")!.getImageData(160, 400, 1, 1).data.slice(0, 3)].join(","))).toBe("255,0,0");
     await canvas.click({ position: { x: 300, y: 100 } });
     await page.keyboard.press("PageDown");
     await expect(win.locator(".title")).toHaveText("doc.pdf - 2/2 (96 dpi)");
