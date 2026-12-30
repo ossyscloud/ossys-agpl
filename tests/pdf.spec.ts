@@ -106,12 +106,13 @@ test("a PDF double-clicked opens in MuPDF's viewer: its page, then the next page
   await expect(eps).toHaveCount(0, { timeout: 20_000 });
 });
 
-// Annotations, saved into the PDF itself: text selected (select dragged with Shift held) and highlighted with Ctrl-H, a note
-// added from the menu where the menu button went down, and Save; the file then holds a Highlight annotation with its quad
-// points and a Text annotation with the note's text and no author, appended to the file as it was (an incremental save: a
-// second %%EOF); opened again it shows both, and the note's text is in the menu over it; the highlight removed, closing asks,
-// and Save there writes the file with the highlight no longer among the page's annotations (its object stays in the file, as
-// everything does through an incremental save).
+// Annotations, saved into the PDF itself. Text dragged across is highlighted, and what is typed in the box that opens is its
+// comment; select clicked twice on the page opens a box for a new note there, and the note is dragged to another place; undo
+// and redo take that back and put it back; Save. The file then holds a Highlight annotation with its quad points and its comment and a Text annotation with the note's text,
+// neither with an author or a date, appended to the file as it was (an incremental save: a second %%EOF). Opened again it
+// shows both; a click on the note opens its text, changed there and kept by a click elsewhere; the highlight removed from the
+// menu, closing asks, and Save there writes the file with the highlight no longer among the page's annotations (its object
+// stays in the file, as everything does through an incremental save). A drag with Shift held selects only.
 test("a PDF is highlighted and given a note, which are saved into the file", async ({ page }) => {
   test.setTimeout(240_000);
   await boot(page);
@@ -149,44 +150,66 @@ test("a PDF is highlighted and given a note, which are saved into the file", asy
     return { all: annots.join("\n"), highlight: one("Highlight"), note: one("Text"), ends: Number((await sh(page, term, "grep -ac %%EOF /home/doc.pdf")).trim()) };
   };
 
+  const drag = async (x0: number, y0: number, x1: number, y1: number) => {
+    await page.mouse.move(box.x + x0, box.y + y0);
+    await page.mouse.down();
+    await page.mouse.move(box.x + x1, box.y + y1, { steps: 5 });
+    await page.mouse.up();
+  };
+  // A pixel of the box's paper, wherever the box is over the page: whether one is open.
+  const boxed = () => canvas.evaluate((c) => {
+    const d = (c as HTMLCanvasElement).getContext("2d")!.getImageData(0, 0, 400, 267).data;
+    let n = 0;
+    for (let i = 0; i < d.length; i += 4) if (d[i] === 0xff && d[i + 1] === 0xfc && d[i + 2] === 0xe8) n++;
+    return n > 1000;
+  });
+
   await open();
   expect(await highlighted()).toBe(0);
-  // (A click first: the window has the keyboard, so it hears Shift go down.)
+  // Shift and a drag: selected, and nothing made. (A click first: the window has the keyboard, so it hears Shift go down.)
   await canvas.click({ position: { x: 300, y: 100 } });
   await page.keyboard.down("Shift");
-  await page.mouse.move(box.x + 15, box.y + 45);
-  await page.mouse.down();
-  await page.mouse.move(box.x + 160, box.y + 95, { steps: 5 });
-  await page.mouse.up();
+  await drag(30, 70, 105, 72);
   await page.keyboard.up("Shift");
-  await page.keyboard.press("Control+h");
+  await expect(title).toHaveText("doc.pdf - 1/2 (96 dpi)");
+  expect(await boxed()).toBe(false);
+  await drag(30, 70, 105, 72);
+  await expect.poll(boxed).toBe(true);
+  await page.keyboard.type("Say more");
+  await canvas.click({ position: { x: 380, y: 30 } });
+  await expect.poll(boxed).toBe(false);
   await expect.poll(highlighted).toBeGreaterThan(40);
   await expect(title).toHaveText("doc.pdf * - 1/2 (96 dpi)");
+  await canvas.dblclick({ position: { x: 200, y: 20 } });
+  await expect.poll(boxed).toBe(true);
+  await page.keyboard.type("Check");
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(boxed).toBe(false);
   expect(await noted()).toBe(0);
-  await menu(300, 150);
-  await page.locator('.menu .entry[data-text="Add note"]').hover();
-  await page.locator(".menu input:visible").fill("Check this");
-  await page.keyboard.press("Enter");
+  await drag(205, 25, 310, 160);
   await expect.poll(noted).toBeGreaterThan(40);
-  await menu(350, 230);
-  await page.locator('.menu .entry[data-text="Save"]').click();
+  await page.keyboard.press("Control+z");
+  await expect.poll(noted).toBe(0);
+  await page.keyboard.press("Control+y");
+  await expect.poll(noted).toBeGreaterThan(40);
+  await page.keyboard.press("Control+s");
   await expect(title).toHaveText("doc.pdf - 1/2 (96 dpi)");
   await win.locator(".close").click();
   let file = await saved();
   expect(file.highlight).toMatch(/\/QuadPoints\[[\d. -]+\]/);
-  expect(file.note).toMatch(/\/Contents\(Check ?this\)/);
+  expect(file.highlight).toMatch(/\/Contents\(Say ?more\)/);
+  expect(file.note).toMatch(/\/Contents\(Check\)/);
   // (No author, and no date: nothing of who made them or when.)
   expect(file.all).not.toMatch(/\/(T|M|CreationDate) ?[(<]/);
   expect(file.ends).toBe(2);
 
-  // Opened again, both are drawn; over the note the menu has its text, and over the highlight Remove highlight.
   await open();
   await expect.poll(async () => [(await highlighted()) > 40, (await noted()) > 40]).toEqual([true, true]);
-  await menu(310, 160);
-  await page.locator('.menu .entry[data-text="Note"]').hover();
-  await expect(page.locator(".menu input:visible")).toHaveValue("Check this");
-  await page.keyboard.press("Escape");
-  await expect(page.locator(".menu")).toHaveCount(0);
+  await canvas.click({ position: { x: 312, y: 162 } });
+  await expect.poll(boxed).toBe(true);
+  await page.keyboard.type(" this");
+  await canvas.click({ position: { x: 380, y: 30 } });
+  await expect.poll(boxed).toBe(false);
   await menu(60, 60);
   await page.locator('.menu .entry[data-text="Remove highlight"]').click();
   await expect.poll(highlighted).toBe(0);

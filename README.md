@@ -13,10 +13,11 @@ builds on the base.
 ## !PDF
 
 `/apps/Office/!PDF` runs `mutool view`: MuPDF's viewer core (`platform/x11/pdfapp.c`, unchanged) under a front end
-written for OSSys, `ports/mupdf/view.c`. It shows PDF, XPS, EPUB, FictionBook and comic-book files, and PostScript
-through Ghostscript. A PDF can be annotated: text is selected by dragging across it with Shift held (or with the menu
-button), Highlight on the menu (Ctrl-H) highlights it, Add note on the menu puts a note where the menu was opened, and
-over a highlight or a note the menu has its text and Remove. Save (Ctrl-S) and Save as write the annotations into the
+written for OSSys, `ports/mupdf/view.c`, with `textbox.c` for the box a note is typed in. It shows PDF, XPS, EPUB, FictionBook and comic-book files, and PostScript
+through Ghostscript. A PDF can be annotated: a drag over text highlights it, and a box opens
+for a comment; a double click adds a note; a click on a note, or on a highlight with a comment, opens its text; and a
+note is dragged to where it should be. With Shift held a drag only selects, to copy. The menu has the same, with Undo and
+Redo, Remove and five colours; on a touch screen a finger held still first and then moved highlights. Save (Ctrl-S) and Save as write the annotations into the
 PDF itself, as standard annotations other readers show, by an incremental save (appended to the file as it was) where
 MuPDF can make one. New annotations carry no author and no date. A PDF's own JavaScript is never run: the viewer's core is compiled so that it does not turn it on. A removed annotation is no longer on its page, but an
 incremental save keeps the file's earlier bytes, so its text can still be found in the file: `mutool clean -g in.pdf
@@ -54,7 +55,7 @@ and `pnpm check:full` always, in both browsers. The base's own tests do not
 assume this component. The recipes' own tests (`ports/<name>/test/run.ts`) are
 run by hand with node, as each says. `component.json`'s `tests` lists them all.
 
-Here: `tests/pdf.spec.ts` (!PDF, MuPDF's viewer: a document opened, paged and zoomed; a PDF highlighted and given a note, saved into the file; a PDF's JavaScript not run); `tests/tools.test.ts` (Ghostscript with qpdf and lpr), `tests/checkpoint.test.ts` (the PDF viewer frozen and thawed); `ports/mupdf/test/run.ts`.
+Here: `tests/pdf.spec.ts` (!PDF, MuPDF's viewer: a document opened, paged and zoomed; a PDF highlighted by dragging and given a comment and a note, the note moved, undone and redone, saved into the file; a PDF's JavaScript not run); `tests/tools.test.ts` (Ghostscript with qpdf and lpr), `tests/checkpoint.test.ts` (the PDF viewer frozen and thawed); `ports/mupdf/test/run.ts`.
 
 ## Corresponding source
 

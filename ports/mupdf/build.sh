@@ -47,7 +47,7 @@ dev="$ports/dev-threads"
 sjlj_c="$repo/toolchains/musl/dl/sjlj.c"
 linked="$ports/mupdf-$version-source/build/ossys/mutool"
 finish() { node "$repo/packages/cli/src/freeze-build.ts" "$linked" "$here/mutool.freeze" "$out/usr/bin/mutool"; }
-up_to_date mupdf "$repo/.cache/sysroot-threads/.built-from" "$here/view.c" "$sjlj_c" "$here"/patches/*.patch "$dev/lib/libSDL2.a" \
+up_to_date mupdf "$repo/.cache/sysroot-threads/.built-from" "$here/view.c" "$here"/textbox.[ch] "$sjlj_c" "$here"/patches/*.patch "$dev/lib/libSDL2.a" \
   && [ -f "$out/usr/bin/mutool" ] && [ -f "$linked" ] && { finish; exit 0; }
 
 src="$(fetch "$url" "$sha")"
@@ -70,18 +70,20 @@ quietly "$src/make-pdfapp.log" nice make "${flags[@]}" build/ossys/platform/x11/
 objects+=(build/ossys/platform/x11/pdfapp.o)
 
 # The viewer's front end, with MuPDF's own flags for a release build, and setjmp's.
-nice "$CC" -pthread "${sjlj[@]}" -O2 -DNDEBUG -DHAVE_PTHREAD -Wall -Werror -Iinclude -Iplatform/x11 -I"$dev/include/SDL2" \
-  -c "$here/view.c" -o build/ossys/view.o
+for f in view textbox; do
+  nice "$CC" -pthread "${sjlj[@]}" -O2 -DNDEBUG -DHAVE_PTHREAD -Wall -Werror -Iinclude -Iplatform/x11 -I"$dev/include/SDL2" \
+    -c "$here/$f.c" -o "build/ossys/$f.o"
+done
 # (ossys-cc refuses the link if a setjmp of the C library's is left, or anything forks. Its names are kept, for finish.)
 quietly "$src/link.log" nice "$CC" -pthread -ossys-sjlj -Wl,--gc-sections -o build/ossys/mutool \
-  "${objects[@]}" build/ossys/view.o build/ossys/libmupdf.a build/ossys/libmupdf-third.a build/ossys/libmupdf-threads.a build/ossys/libmupdf-pkcs7.a \
+  "${objects[@]}" build/ossys/view.o build/ossys/textbox.o build/ossys/libmupdf.a build/ossys/libmupdf-third.a build/ossys/libmupdf-threads.a build/ossys/libmupdf-pkcs7.a \
   -L"$dev/lib" -lSDL2 -lm
 
 doc="$out/usr/share/doc/mupdf"
 rm -rf "$doc" && mkdir -p "$out/usr/bin" "$doc/ossys" "$doc/thirdparty" "$doc/fonts"
 finish
 install -m 644 -t "$doc" COPYING README CHANGES
-install -m 644 -t "$doc/ossys" "$here/view.c" "$sjlj_c" "$here"/patches/*.patch
+install -m 644 -t "$doc/ossys" "$here/view.c" "$here"/textbox.[ch] "$sjlj_c" "$here"/patches/*.patch
 for d in brotli cmark-gfm extract freetype gumbo-parser harfbuzz jbig2dec lcms2 libjpeg mujs openjpeg zlib; do
   mkdir -p "$doc/thirdparty/$d"
   for f in LICENSE LICENSE.TXT COPYING docs/FTL.TXT; do [ -f "thirdparty/$d/$f" ] && install -m 644 "thirdparty/$d/$f" "$doc/thirdparty/$d/"; done
@@ -100,7 +102,8 @@ here). You may have the complete source of this program:
   MuPDF's release:  $url
                     SHA-256 $sha
   OSSys's changes:  ossys/mutool-view.patch (applied with patch -p1), which adds the command
-                    \`view\` to mutool; ossys/view.c, the viewer's front end (SDL 2; the viewer's
+                    \`view\` to mutool; ossys/view.c, the viewer's front end, with textbox.c and
+                    textbox.h, the box a note is typed in (SDL 2; the viewer's
                     core, platform/x11/pdfapp.c, is compiled with -Dpdf_enable_js=muview_no_js,
                     so that it runs no JavaScript of a document's), and
                     ossys/sjlj.c, setjmp and longjmp on WebAssembly exceptions, compiled and

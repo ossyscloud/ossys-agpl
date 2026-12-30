@@ -33,7 +33,7 @@ offered with them.
 
 Files under a program's licence, by recipe
 
-ports/mupdf/view.c, ports/mupdf/patches/mutool-view.patch
+ports/mupdf/view.c, ports/mupdf/textbox.c, ports/mupdf/textbox.h, ports/mupdf/patches/mutool-view.patch
     MuPDF's viewer as one of mutool's commands: AGPL-3.0-or-later, MuPDF's
     licence.
 

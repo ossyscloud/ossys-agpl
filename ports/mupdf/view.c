@@ -49,14 +49,27 @@
  * saying why along the top. Print on the menu hands the document to lpr, which has the browser
  * print it (a document that is not a PDF is made one first by `mutool convert`).
  *
- * Annotations (a PDF only; MuPDF's own pdf_annot functions do the work). Text is selected as pdfapp
- * selects it, a rectangle dragged with the menu button, or with select while Shift is held, and what
- * was selected stays shown until the next click or key. Highlight on the menu (Ctrl-H) makes a
- * Highlight annotation of it, a quad for each line. Add note on the menu makes a Text annotation (a
- * sticky note) where the menu button went down, with the text typed there. Over a highlight or a
- * note, the menu has its text to change (Note) and Remove; a click on one shows its text along the
- * top. A new annotation has no author and no date. A PDF's own JavaScript is never run (muview_no_js). The text is only ever text: it is stored as the
- * annotation's Contents and drawn here in the line along the top.
+ * Annotations (a PDF only; MuPDF's own pdf_annot functions do the work). What a drag with select does is
+ * settled where it goes down. On text (on a line, or as good as) it selects as it goes, as the text is
+ * read, and when it is let go makes a Highlight annotation of it, a quad for each line, and opens a box
+ * beside it for a comment. On a note (a Text annotation, a sticky note) it moves the note. Anywhere else
+ * it is pdfapp's, which moves the page: pdfapp is told of no press on text or a note, so a link under one
+ * is followed when the button is let go where it went down. With Shift held it only selects, and the text
+ * goes to the clipboard; so does a rectangle dragged with the menu button (pdfapp's). A second click on the
+ * page adds a note there, and a click on a note, or on a highlight with a comment (which has a small mark
+ * at its end), opens its text in the box. A finger moved at once scrolls the page, and one held still
+ * first is a drag with select (the desktop's gestures), so it highlights.
+ *
+ * The box is drawn here, in the window (textbox.c is its text): the desktop's own forms have no field of
+ * several lines, cannot be put beside a place on the page, and their events do not reach a program of
+ * SDL's. A press elsewhere, another page, a save or closing the window keeps what was typed; Escape does
+ * not. A new note is made only when its box closes with something in it.
+ *
+ * Every change is one step of MuPDF's journal, so Undo and Redo (Ctrl-Z, Ctrl-Y) take it back and put
+ * it back; the journal is begun at the first change, and ends with a save, as the document is then
+ * opened again. A new annotation has no author and no date. An annotation's text and author come from outside:
+ * they are only ever drawn as text. A PDF's own JavaScript is never run (muview_no_js).
+ *
  * Save (Ctrl-S) writes them into the file itself: where MuPDF can, as an incremental save, appended
  * to the file as it was (nothing of the original is rewritten, so a signature in it still covers
  * what it covered); else (a file MuPDF had to repair) the whole file written anew beside it and
@@ -64,10 +77,12 @@
  * to that, and renames it. The document is then opened again from what was written. The title has
  * a star after the name while there is something not saved; closing the window, Quit or opening
  * another file then asks first, with a menu (Save, Discard, Cancel: an SDL program has no boxes on
- * the desktop). A file that cannot be written, or a PDF whose permissions forbid annotation, is
- * not annotated: the entries are grey and Ctrl-H says why.
+ * the desktop). For a file that cannot be written the first annotation says so, and Save there, and
+ * Ctrl-S, are Save as with a field for the name. A PDF whose permissions forbid annotation is not
+ * annotated: a drag across its text only selects it, and says why, once.
  */
 #include "pdfapp.h"
+#include "textbox.h"
 
 #include <SDL.h>
 #include <SDL_ossys.h>
@@ -111,22 +126,38 @@ static enum { FIT_NONE, FIT_WIDTH, FIT_PAGE } fit = FIT_WIDTH;
 static int fit_w, fit_h, fit_page, fit_rotate;
 static float density = 1;         /* the window's pixels to each of the desktop's (SDL's points) */
 
-/* Annotations. The document can take them (else annot_why says why not); some were made, changed or removed
-   since it was opened or saved. The text last selected (a rectangle of the page, in the page's own
-   units, so it stays where it is through a zoom), on which page. */
-static int annot_ok, changed;
+/* Annotations. The document can take them (else annot_why says why not), though its file may not be writable (then they
+   are saved as another); some were made, changed or removed since it was opened or saved. */
+static int annot_ok, unwritable, changed;
 static const char *annot_why = "";
-static int have_sel, sel_page;
-static fz_rect sel;
-static int shift_select;          /* select went down with Shift: pdfapp is told the selecting button */
+static int told;                  /* why it is not annotated, or not saved, was said */
+/* The text last selected, on which page: a quad for each line of it (in the page's own units, so it stays where it is through
+   a zoom), the places it was selected between, and the text. */
+static int have_sel, sel_page, sel_n;
+static fz_quad sel_quads[1024];
+static fz_point sel_a, sel_b;
+static char *sel_text;
+/* The colours to highlight in, and to make notes of: the one last chosen on the menu, for as long as the program runs. */
+static const struct { const char *name; float rgb[3]; } colours[] = {
+	{ "Yellow", { 1, 1, 0 } }, { "Green", { 0.6f, 1, 0.5f } }, { "Blue", { 0.55f, 0.85f, 1 } }, { "Pink", { 1, 0.65f, 0.85f } }, { "Orange", { 1, 0.75f, 0.3f } },
+};
+static int colour;
+/* The highlights of the page that have a comment (the top right of each), where a mark is drawn. */
+static fz_point marks[256];
+static int marks_n, marks_stale;
+/* Select held down: what the drag is for, settled where it went down (pdfapp's, to move the page, or its presentation; text;
+   a note; the box), whether it moved, and what a click needs to know when it is let go. */
+static enum { GRAB_NONE, GRAB_PAGE, GRAB_TEXT, GRAB_NOTE, GRAB_BOX, GRAB_DEAD } grab;
+static int moved, press_x, press_y, press_page, press_clicks, press_shift, press_closed, press_link;
+static int clicked;               /* the last click did nothing, so the next may be the second of two */
+static fz_point press_at;
 static int shift_held;            /* Shift, as its own key events say, in their order among the mouse's */
-static int click_x = -1, click_y; /* where select went down (let go there, it is a click: a note says its text) */
-/* The menu last shown, and for the window's own: the page it was shown on, whether its place is on the page,
-   that place, the annotation there (its number among the page's, or -1) and its text as the menu showed it. */
-static enum { MENU_WINDOW, MENU_ASK } menu_shown;
+static Uint32 scroll_at;          /* selecting past the window's edge scrolls the page then */
+/* The menu last shown, and for the window's own: the page it was shown on, whether its place is on the page, that place,
+   and the annotation there (its number among the page's, or -1). */
+static enum { MENU_WINDOW, MENU_ASK, MENU_BOX } menu_shown;
 static int menu_page, menu_on_page, menu_annot;
 static fz_point menu_point;
-static char note_was[2048];
 /* The window is to close (asked first if something is not saved); what the question was about, and the file
    to open once it is answered. A document being opened again after a save has its password again. */
 static int close_wanted;
@@ -243,14 +274,22 @@ void wincopyfile(pdfapp_t *a, char *source, char *target)
 		pdfapp_warn(a, "cannot copy to %s: %s", target, strerror(errno));
 }
 
+static int pointer_over(void);
+
 void wincursor(pdfapp_t *a, int curs)
 {
+	if (curs == ARROW)
+		curs = pointer_over();
 	if (curs >= 0 && curs < 4 && cursors[curs])
 		SDL_SetCursor(cursors[curs]);
 }
 
-void wintitle(pdfapp_t *a, char *title)
+static char title_given[512];       /* as pdfapp last gave it */
+
+static void wintitle_again(void)
 {
+	pdfapp_t *a = &app;
+	char *title = title_given;
 	/* A star after the name while annotations are not saved. */
 	char shown[512], starred[512];
 	size_t name = changed && a->doctitle ? strlen(a->doctitle) : 0;
@@ -270,13 +309,26 @@ void wintitle(pdfapp_t *a, char *title)
 	SDL_SetWindowTitle(window, title);
 }
 
+void wintitle(pdfapp_t *a, char *title)
+{
+	/* (Called whenever the page is drawn: its annotations may be others.) */
+	marks_stale = 1;
+	fz_strlcpy(title_given, title, sizeof title_given);
+	wintitle_again();
+}
+
 void winhelp(pdfapp_t *a)
 {
 	fprintf(stderr, "%s\n%s"
+		"Select, dragged over text\t-- highlight it, and type a comment if you like\n"
+		"Select, dragged elsewhere\t-- move the page; a note, the note\n"
+		"Select, clicked twice\t-- add a note there\n"
+		"Select on a note, or on a highlight with a comment\t-- its text (Escape: as it was)\n"
 		"Shift and select, or the menu button, dragged\t-- select text (and copy it)\n"
 		"Ctrl-H\t\t-- highlight the text selected\n"
+		"Ctrl-Z, Ctrl-Y\t-- undo, redo\n"
 		"Ctrl-S\t\t-- save the annotations into the PDF\n"
-		"The menu button\t-- the menu: Add note, and over a note or a highlight its text and Remove\n",
+		"The menu button\t-- the menu\n",
 		pdfapp_version(a), pdfapp_usage(a));
 }
 
@@ -327,6 +379,71 @@ void winopenuri(pdfapp_t *a, char *uri)
 		waitpid(pid, NULL, WNOHANG);
 }
 
+static fz_font *the_font(void)
+{
+	if (!ui_font)
+		ui_font = fz_new_base14_font(app.ctx, "Helvetica");
+	return ui_font;
+}
+
+/* One line of text in the middle of a band `h` high at the top of an RGB pixmap, from x (under 0: ending that far from the
+   right) and not past `to`; how wide it is. */
+static void clip_to(fz_context *ctx, fz_device *dev, float x, float y)
+{
+	fz_path *path = fz_new_path(ctx);
+	fz_try(ctx)
+	{
+		fz_rectto(ctx, path, 0, 0, x, y);
+		fz_clip_path(ctx, dev, path, 0, fz_identity, fz_infinite_rect);
+	}
+	fz_always(ctx)
+		fz_drop_path(ctx, path);
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+}
+
+static int words(fz_context *ctx, fz_pixmap *pix, const char *s, int x, int h, int to, int rgb)
+{
+	float size = 13 * density, ink[3] = { (rgb >> 16) / 255.0f, (rgb >> 8 & 255) / 255.0f, (rgb & 255) / 255.0f }, wide = 0;
+	fz_font *font = the_font();
+	fz_text *text = fz_new_text(ctx);
+	fz_device *dev = NULL;
+	fz_var(dev);
+	fz_try(ctx)
+	{
+		wide = fz_measure_string(ctx, font, fz_scale(size, size), s, 0, 0, FZ_BIDI_LTR, FZ_LANG_UNSET).e;
+		if (x < 0)
+			x += fz_pixmap_width(ctx, pix) - (int)wide;
+		fz_show_string(ctx, text, font, fz_make_matrix(size, 0, 0, -size, x, h / 2 + size * 0.35f), s, 0, 0, FZ_BIDI_LTR, FZ_LANG_UNSET);
+		dev = fz_new_draw_device(ctx, fz_identity, pix);
+		clip_to(ctx, dev, to, h);
+		fz_fill_text(ctx, dev, text, fz_identity, fz_device_rgb(ctx), ink, 1, fz_default_color_params);
+		fz_pop_clip(ctx, dev);
+		fz_close_device(ctx, dev);
+	}
+	fz_always(ctx)
+	{
+		fz_drop_device(ctx, dev);
+		fz_drop_text(ctx, text);
+	}
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+	return (int)wide;
+}
+
+static void put_pixmap(SDL_Surface *to, fz_pixmap *pix, int x, int y)
+{
+	fz_context *ctx = app.ctx;
+	SDL_Surface *s = SDL_CreateRGBSurfaceWithFormatFrom(fz_pixmap_samples(ctx, pix), fz_pixmap_width(ctx, pix), fz_pixmap_height(ctx, pix), 24,
+		(int)fz_pixmap_stride(ctx, pix), SDL_PIXELFORMAT_RGB24);
+	if (s)
+	{
+		SDL_Rect at = { x, y, s->w, s->h };
+		SDL_BlitSurface(s, NULL, to, &at);
+		SDL_FreeSurface(s);
+	}
+}
+
 /* Text in a band the width of the window from y, h high, drawn by MuPDF in its Helvetica, `size` points
    high, on grey `bg` (0 to 255) in grey `fg`; at the left, or centred. */
 static void draw_text(SDL_Surface *to, const char *s, int y, int h, float size, int centred, int bg, int fg)
@@ -344,8 +461,7 @@ static void draw_text(SDL_Surface *to, const char *s, int y, int h, float size, 
 	fz_var(dev);
 	fz_try(ctx)
 	{
-		if (!ui_font)
-			ui_font = fz_new_base14_font(ctx, "Helvetica");
+		the_font();
 		pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), w, h, NULL, 0);
 		fz_clear_pixmap_with_value(ctx, pix, bg);
 		text = fz_new_text(ctx);
@@ -363,14 +479,7 @@ static void draw_text(SDL_Surface *to, const char *s, int y, int h, float size, 
 		dev = fz_new_draw_device(ctx, fz_identity, pix);
 		fz_fill_text(ctx, dev, text, fz_identity, fz_device_rgb(ctx), ink, 1, fz_default_color_params);
 		fz_close_device(ctx, dev);
-		SDL_Surface *line = SDL_CreateRGBSurfaceWithFormatFrom(fz_pixmap_samples(ctx, pix), w, h, 24,
-			(int)fz_pixmap_stride(ctx, pix), SDL_PIXELFORMAT_RGB24);
-		if (line)
-		{
-			SDL_Rect at = { 0, y, w, h };
-			SDL_BlitSurface(line, NULL, to, &at);
-			SDL_FreeSurface(line);
-		}
+		put_pixmap(to, pix, 0, y);
 	}
 	fz_always(ctx)
 	{
@@ -455,6 +564,8 @@ static void show_bar(void)
 	SDL_UpdateWindowSurfaceRects(window, rects, 2);
 }
 
+static void draw_annotating(SDL_Surface *to);
+
 static void show(int whole)
 {
 	SDL_Surface *to = SDL_GetWindowSurface(window);
@@ -478,13 +589,9 @@ static void show(int whole)
 			unsigned char *samples = fz_pixmap_samples(ctx, app.image), *rgba = NULL;
 			SDL_Surface *page = NULL;
 
-			/* The selection being made (or the text last selected) and the search hits are shown inverted. */
+			/* The rectangle being dragged with the menu button and the search hits are shown inverted. */
+			int invert = app.iscopying;
 			fz_rect inverted = app.selr;
-			if (have_sel && sel_page != app.pageno)
-				have_sel = 0;
-			int invert = app.iscopying || have_sel;
-			if (!app.iscopying && have_sel)
-				inverted = fz_transform_rect(sel, view_ctm());
 			if (invert)
 				pdfapp_invert(&app, inverted);
 			pdfapp_inverthit(&app);
@@ -515,6 +622,7 @@ static void show(int whole)
 			pdfapp_inverthit(&app);
 			if (invert)
 				pdfapp_invert(&app, inverted);
+			draw_annotating(to);
 		}
 	}
 	draw_status(to);
@@ -522,28 +630,31 @@ static void show(int whole)
 	SDL_UpdateWindowSurface(window);
 }
 
+static void select_rect(fz_rect r);
+
+/* The text selected goes to the clipboard: a rectangle dragged with the menu button, as it is let go. */
 void windocopy(pdfapp_t *a)
 {
 	static unsigned short ucs[1 << 16];
-	static char utf8[(1 << 16) * 3 + 1];
-	char *p = utf8;
-	if (!have_doc)
+	fz_context *ctx = a->ctx;
+	if (!have_doc || !a->page_text)
 		return;
 	/* (The menu button let go where it went down shows the menu: nothing is selected by that.) */
 	if (menu_x >= 0 && abs(mouse_x - menu_x) < px(4) && abs(mouse_y - menu_y) < px(4))
 		return;
 	pdfapp_oncopy(a, ucs, (int)(sizeof ucs / sizeof ucs[0]));
+	if (!ucs[0])
+		return;
+	fz_free(ctx, sel_text);
+	char *p = sel_text = fz_malloc_no_throw(ctx, sizeof ucs / sizeof ucs[0] * 3 + 1);
+	if (!p)
+		return;
 	for (unsigned short *c = ucs; *c; c++)
 		p += fz_runetochar(p, *c);
 	*p = 0;
-	if (utf8[0])
-	{
-		SDL_SetClipboardText(utf8);
-		sel = fz_transform_rect(a->selr, fz_invert_matrix(view_ctm()));
-		sel_page = a->pageno;
-		have_sel = 1;
-		dirty = 1;
-	}
+	SDL_SetClipboardText(sel_text);
+	select_rect(fz_transform_rect(a->selr, fz_invert_matrix(view_ctm())));
+	dirty = 1;
 }
 
 /* The page made to fit the window, if it is to and was not for this window, page and rotation. Not while the
@@ -764,6 +875,18 @@ static void on_mouse(int x, int y, int button, int mods, int state)
 	pdfapp_onmouse(&app, x, y, button, mods, state);
 }
 
+static int save(const char *to);
+static void ask(int what);
+
+/* Text from outside on one line. */
+static void one_line(char *to, size_t size, const char *text)
+{
+	fz_strlcpy(to, text ? text : "", size);
+	for (char *c = to; *c; c++)
+		if ((unsigned char)*c < 32)
+			*c = ' ';
+}
+
 /* Print: the document handed to lpr, which has the page print it with the browser's own print. A PDF
    goes as it is; anything else (XPS, EPUB, CBZ...) is made a PDF by mutool convert first, which
    lpr removes: in /tmp/.ossys, the part of /tmp that confined programs do not have (OSSys's ADR 0178), or in /tmp when a
@@ -800,16 +923,19 @@ static pdf_document *the_pdf(void) { return have_doc && app.doc ? pdf_specifics(
 /* A document was opened: whether it takes annotations. */
 static void opened(void)
 {
-	changed = have_sel = 0;
+	changed = have_sel = told = unwritable = 0;
+	grab = GRAB_NONE;
+	marks_stale = 1;
 	annot_ok = 0;
 	if (!the_pdf())
 		annot_why = "Only a PDF can be annotated";
 	else if (!fz_has_permission(app.ctx, app.doc, FZ_PERMISSION_ANNOTATE))
 		annot_why = "This PDF does not allow annotation";
-	else if (access(app.docpath, W_OK) != 0)
-		annot_why = "This file cannot be written, so it is not annotated";
 	else
+	{
 		annot_ok = 1;
+		unwritable = access(app.docpath, W_OK) != 0;
+	}
 }
 
 /* A place in the window: whether it is on the page shown, and where on the page (in the page's units). */
@@ -825,45 +951,6 @@ static fz_point page_point(int x, int y)
 	return fz_transform_point(p, fz_invert_matrix(view_ctm()));
 }
 
-static int is_ours(pdf_annot *a)
-{
-	enum pdf_annot_type type = pdf_annot_type(app.ctx, a);
-	return type == PDF_ANNOT_TEXT || type == PDF_ANNOT_HIGHLIGHT;
-}
-
-/* The note or highlight at a place on the page (a note before a highlight, the later made before the
-   earlier), and its number among the page's annotations; NULL if none. (May throw.) */
-static pdf_annot *annot_at(pdf_page *page, fz_point p, int *number)
-{
-	fz_context *ctx = app.ctx;
-	pdf_annot *found = NULL;
-	int i = 0;
-	for (pdf_annot *a = pdf_first_annot(ctx, page); a; a = pdf_next_annot(ctx, a), i++)
-	{
-		int hit = 0;
-		if (pdf_annot_type(ctx, a) == PDF_ANNOT_TEXT)
-			hit = fz_is_point_inside_rect(p, fz_expand_rect(pdf_bound_annot(ctx, a), 2));
-		else if (pdf_annot_type(ctx, a) == PDF_ANNOT_HIGHLIGHT && !(found && pdf_annot_type(ctx, found) == PDF_ANNOT_TEXT))
-			for (int q = pdf_annot_quad_point_count(ctx, a) - 1; q >= 0 && !hit; q--)
-				hit = fz_is_point_inside_quad(p, pdf_annot_quad_point(ctx, a, q));
-		if (hit)
-		{
-			found = a;
-			*number = i;
-		}
-	}
-	return found;
-}
-
-/* The page to annotate, or NULL, saying why. */
-static pdf_page *annot_page(void)
-{
-	pdf_page *page = annot_ok && app.page ? pdf_page_from_fz_page(app.ctx, app.page) : NULL;
-	if (!page)
-		say(4000, have_doc ? annot_why : "No document");
-	return page;
-}
-
 /* What went wrong (in a fz_catch), along the top. */
 static void say_caught(const char *doing)
 {
@@ -873,155 +960,826 @@ static void say_caught(const char *doing)
 	say(6000, text);
 }
 
-/* The page was annotated: it is drawn again with what it has now, and the title gets its star. */
-static void annotated(void)
+/* ---- The page's text ---- */
+
+/* How far t is outside the range that a rectangle has along a direction, and that range. */
+static float outside(fz_rect r, fz_point dir, float t, float *lo, float *hi)
 {
-	changed = 1;
-	have_sel = 0;
-	pdfapp_reloadpage(&app);
+	float x0 = r.x0 * dir.x, x1 = r.x1 * dir.x, y0 = r.y0 * dir.y, y1 = r.y1 * dir.y;
+	*lo = fz_min(x0, x1) + fz_min(y0, y1);
+	*hi = fz_max(x0, x1) + fz_max(y0, y1);
+	return t < *lo ? *lo - t : t > *hi ? t - *hi : 0;
+}
+
+/* The line of text a place on the page belongs to: whether the place is on it (or as good as), and the point of its
+   middle nearest to the place. Beside a line is nearer to it than above or below it, within its block; another block
+   (another column) is as far as it is. NULL-safe; 0 where the page has no text. */
+static int text_near(fz_point p, fz_point *on)
+{
+	float least = 1e30f;
+	int is_on = 0;
+	*on = p;
+	if (!have_doc || !app.page_text)
+		return 0;
+	for (fz_stext_block *block = app.page_text->first_block; block; block = block->next)
+	{
+		if (block->type != FZ_STEXT_BLOCK_TEXT)
+			continue;
+		for (fz_stext_line *line = block->u.t.first_line; line; line = line->next)
+		{
+			fz_point dir = line->dir, up = { -line->dir.y, line->dir.x };
+			float t = p.x * dir.x + p.y * dir.y, s = p.x * up.x + p.y * up.y;
+			float lo, hi, under, over, along, across, away;
+			if (!line->first_char)
+				continue;
+			away = outside(block->bbox, dir, t, &lo, &hi);
+			across = outside(line->bbox, up, s, &under, &over);
+			along = outside(line->bbox, dir, t, &lo, &hi);
+			if (across + away + along * 0.02f < least)
+			{
+				least = across + away + along * 0.02f;
+				is_on = across == 0 && along < 3;
+				t = fz_clamp(t, lo + 0.1f, fz_max(lo, hi - 0.1f));
+				s = (under + over) / 2;
+				on->x = t * dir.x + s * up.x;
+				on->y = t * dir.y + s * up.y;
+			}
+		}
+	}
+	return is_on;
+}
+
+/* What is selected: the text between two places, line by line as it is read (a drag with select). The clipboard has it when
+   the drag ends (take_text). */
+static void select_between(fz_point a, fz_point b)
+{
+	text_near(a, &a);
+	text_near(b, &b);
+	sel_a = a;
+	sel_b = b;
+	sel_page = app.pageno;
+	sel_n = app.page_text ? fz_highlight_selection(app.ctx, app.page_text, a, b, sel_quads, (int)nelem(sel_quads)) : 0;
+	have_sel = sel_n > 0;
 	dirty = 1;
 }
 
-/* Highlight: a Highlight annotation over the text selected, a quad for each line that has some of it
-   (the characters pdfapp's copy takes: those the rectangle touches). Yellow, MuPDF's own default. */
-static void highlight(void)
+static void take_text(void)
 {
 	fz_context *ctx = app.ctx;
-	pdf_page *page = annot_page();
-	pdf_annot *annot = NULL;
-	static fz_quad quads[1024];
-	int n = 0;
-	if (!page)
-		return;
-	if (have_sel && sel_page == app.pageno && app.page_text)
-		for (fz_stext_block *block = app.page_text->first_block; block; block = block->next)
-		{
-			if (block->type != FZ_STEXT_BLOCK_TEXT)
-				continue;
-			for (fz_stext_line *line = block->u.t.first_line; line; line = line->next)
-			{
-				fz_rect r = fz_empty_rect;
-				for (fz_stext_char *ch = line->first_char; ch; ch = ch->next)
-				{
-					fz_rect b = fz_rect_from_quad(ch->quad);
-					if (b.x1 >= sel.x0 && b.x0 <= sel.x1 && b.y1 >= sel.y0 && b.y0 <= sel.y1)
-						r = fz_union_rect(r, b);
-				}
-				if (!fz_is_empty_rect(r) && n < (int)nelem(quads))
-					quads[n++] = fz_quad_from_rect(r);
-			}
-		}
-	if (!n)
-	{
-		say(4000, "Select the text first: drag across it with Shift held, or with the menu button");
-		return;
-	}
-	fz_var(annot);
 	fz_try(ctx)
 	{
-		annot = pdf_create_annot(ctx, page, PDF_ANNOT_HIGHLIGHT);
-		pdf_set_annot_quad_points(ctx, annot, n, quads);
-		pdf_update_annot(ctx, annot);
-	}
-	fz_always(ctx)
-		pdf_drop_annot(ctx, annot);
-	fz_catch(ctx)
-	{
-		say_caught("Cannot highlight");
-		return;
-	}
-	annotated();
-}
-
-/* Add note: a Text annotation (a sticky note) with its corner at a place on the page. */
-static void add_note(fz_point at, const char *text)
-{
-	fz_context *ctx = app.ctx;
-	pdf_page *page = annot_page();
-	pdf_annot *annot = NULL;
-	if (!page)
-		return;
-	fz_var(annot);
-	fz_try(ctx)
-	{
-		fz_rect r = { at.x, at.y, at.x + 20, at.y + 20 };
-		annot = pdf_create_annot(ctx, page, PDF_ANNOT_TEXT);
-		pdf_set_annot_rect(ctx, annot, r);
-		pdf_set_annot_popup(ctx, annot, fz_make_rect(r.x1 + 4, r.y0, r.x1 + 204, r.y0 + 100));
-		pdf_set_annot_contents(ctx, annot, text);
-		pdf_update_annot(ctx, annot);
-	}
-	fz_always(ctx)
-		pdf_drop_annot(ctx, annot);
-	fz_catch(ctx)
-	{
-		say_caught("Cannot add the note");
-		return;
-	}
-	annotated();
-}
-
-/* The annotation the menu was shown over: given new text, or (text NULL) removed. */
-static void change_annot(const char *text)
-{
-	fz_context *ctx = app.ctx;
-	pdf_page *page = menu_annot >= 0 && menu_page == app.pageno ? annot_page() : NULL;
-	if (!page)
-		return;
-	fz_try(ctx)
-	{
-		pdf_annot *a = pdf_first_annot(ctx, page);
-		for (int i = 0; a && i < menu_annot; i++)
-			a = pdf_next_annot(ctx, a);
-		if (!a || !is_ours(a))
-			fz_throw(ctx, FZ_ERROR_ARGUMENT, "it is no longer there");
-		if (text)
-		{
-			pdf_set_annot_contents(ctx, a, text);
-			pdf_update_annot(ctx, a);
-		}
-		else
-			pdf_delete_annot(ctx, page, a);
-	}
-	fz_catch(ctx)
-	{
-		say_caught(text ? "Cannot change the note" : "Cannot remove it");
-		return;
-	}
-	menu_annot = -1;
-	annotated();
-}
-
-/* An annotation's text on one line, for the menu's field and the line along the top. */
-static void one_line(char *to, size_t size, const char *text)
-{
-	fz_strlcpy(to, text ? text : "", size);
-	for (char *c = to; *c; c++)
-		if (*c == '\n' || *c == '\r' || *c == '\t')
-			*c = ' ';
-}
-
-/* A click on a note or a highlight shows its text along the top (of any PDF, one that cannot be written too). */
-static void show_note(int x, int y)
-{
-	fz_context *ctx = app.ctx;
-	pdf_page *page = the_pdf() && app.page && on_page(x, y) ? pdf_page_from_fz_page(ctx, app.page) : NULL;
-	if (!page)
-		return;
-	fz_try(ctx)
-	{
-		int number;
-		pdf_annot *a = annot_at(page, page_point(x, y), &number);
-		const char *text = a ? pdf_annot_contents(ctx, a) : NULL;
-		if (text && text[0])
-		{
-			char line[sizeof note_was + 8] = "Note: ";
-			one_line(line + 6, sizeof line - 6, text);
-			say(8000, line);
-		}
+		char *s = have_sel ? fz_copy_selection(ctx, app.page_text, sel_a, sel_b, 0) : NULL;
+		fz_free(ctx, sel_text);
+		sel_text = s;
+		if (s && s[0])
+			SDL_SetClipboardText(s);
 	}
 	fz_catch(ctx)
 		fz_ignore_error(ctx);
+}
+
+/* Or what a rectangle touches (a drag with the menu button, pdfapp's): a quad for each line that has some of it. */
+static void select_rect(fz_rect r)
+{
+	sel_page = app.pageno;
+	sel_n = 0;
+	for (fz_stext_block *block = app.page_text ? app.page_text->first_block : NULL; block; block = block->next)
+	{
+		if (block->type != FZ_STEXT_BLOCK_TEXT)
+			continue;
+		for (fz_stext_line *line = block->u.t.first_line; line; line = line->next)
+		{
+			fz_rect q = fz_empty_rect;
+			for (fz_stext_char *ch = line->first_char; ch; ch = ch->next)
+			{
+				fz_rect b = fz_rect_from_quad(ch->quad);
+				if (b.x1 >= r.x0 && b.x0 <= r.x1 && b.y1 >= r.y0 && b.y0 <= r.y1)
+					q = fz_union_rect(q, b);
+			}
+			if (!fz_is_empty_rect(q) && sel_n < (int)nelem(sel_quads))
+				sel_quads[sel_n++] = fz_quad_from_rect(q);
+		}
+	}
+	have_sel = sel_n > 0;
+}
+
+/* The link at a place on the page. */
+static int link_at(fz_point p)
+{
+	for (fz_link *l = app.page_links; l; l = l->next)
+		if (fz_is_point_inside_rect(p, l->rect))
+			return 1;
+	return 0;
+}
+
+/* ---- The page's notes and highlights ---- */
+
+static int is_note(pdf_annot *a) { return pdf_annot_type(app.ctx, a) == PDF_ANNOT_TEXT; }
+static int is_ours(pdf_annot *a) { return is_note(a) || pdf_annot_type(app.ctx, a) == PDF_ANNOT_HIGHLIGHT; }
+static int has_text(pdf_annot *a) { const char *s = pdf_annot_contents(app.ctx, a); return s && s[0]; }
+static int is_reply(pdf_annot *a) { return pdf_dict_get(app.ctx, pdf_annot_obj(app.ctx, a), PDF_NAME(IRT)) != NULL; }
+
+/* The page shown, if it is a PDF's. */
+static pdf_page *shown_page(void) { return the_pdf() && app.page ? pdf_page_from_fz_page(app.ctx, app.page) : NULL; }
+
+/* The note or highlight at a place on the page (a note before a highlight, what was made later before what was earlier,
+   a reply only where nothing else is), and its number among the page's annotations; NULL if none. (May throw.) */
+static pdf_annot *annot_at(pdf_page *page, fz_point p, int *number)
+{
+	fz_context *ctx = app.ctx;
+	pdf_annot *found = NULL;
+	int i = 0, best = 0;
+	for (pdf_annot *a = pdf_first_annot(ctx, page); a; a = pdf_next_annot(ctx, a), i++)
+	{
+		int hit = 0, rank;
+		if (!is_ours(a) || (pdf_annot_flags(ctx, a) & (PDF_ANNOT_IS_HIDDEN | PDF_ANNOT_IS_NO_VIEW)))
+			continue;
+		rank = is_note(a) ? 3 : 2;
+		if (is_reply(a))
+			rank = 1;
+		if (rank < best)
+			continue;
+		if (is_note(a))
+			hit = fz_is_point_inside_rect(p, fz_expand_rect(pdf_bound_annot(ctx, a), 4 * density * 72 / app.resolution)); /* (small when the page is) */
+		else
+			for (int q = pdf_annot_quad_point_count(ctx, a) - 1; q >= 0 && !hit; q--)
+				hit = fz_is_point_inside_quad(p, pdf_annot_quad_point(ctx, a, q));
+		if (hit)
+		{
+			found = a;
+			best = rank;
+			*number = i;
+		}
+	}
+	return found;
+}
+
+/* That of the page shown: its number (-1: none), whether it is a note, whether it has text, and where it is. */
+struct spot { int annot, note, text, flags; fz_rect at; float rgb[3]; };
+static struct spot press_spot;
+
+static struct spot spot_at(fz_point p)
+{
+	fz_context *ctx = app.ctx;
+	struct spot s = { -1, 0, 0, 0, { 0, 0, 0, 0 }, { 1, 1, 0 } };
+	pdf_page *page = shown_page();
+	fz_try(ctx)
+	{
+		int number;
+		pdf_annot *a = page ? annot_at(page, p, &number) : NULL;
+		if (a)
+		{
+			s.note = is_note(a);
+			s.text = has_text(a);
+			s.flags = pdf_annot_flags(ctx, a);
+			s.at = pdf_bound_annot(ctx, a);
+			int n;
+			float c[4];
+			pdf_annot_color(ctx, a, &n, c);
+			for (int i = 0; n == 3 && i < 3; i++)
+				s.rgb[i] = fz_clamp(c[i], 0, 1);
+			s.annot = number;
+		}
+	}
+	fz_catch(ctx)
+	{
+		fz_ignore_error(ctx);
+		s.annot = -1;
+	}
+	return s;
+}
+
+/* Where the highlights with a comment are marked: the top right of the first line of each. Found again when the page is drawn. */
+static void find_marks(void)
+{
+	fz_context *ctx = app.ctx;
+	pdf_page *page = shown_page();
+	marks_stale = marks_n = 0;
+	fz_try(ctx)
+		for (pdf_annot *a = page ? pdf_first_annot(ctx, page) : NULL; a && marks_n < (int)nelem(marks); a = pdf_next_annot(ctx, a))
+			if (!is_note(a) && is_ours(a) && has_text(a) && pdf_annot_quad_point_count(ctx, a) > 0)
+				marks[marks_n++] = pdf_annot_quad_point(ctx, a, 0).ur;
+	fz_catch(ctx)
+		fz_ignore_error(ctx);
+}
+
+/* ---- Changing them ---- */
+
+enum { EDIT_HIGHLIGHT, EDIT_NOTE, EDIT_TEXT, EDIT_MOVE, EDIT_COLOUR, EDIT_REMOVE };
+
+/* A note's top left put at a place on the page, kept within it. (A note is drawn upright and at its own size whatever the
+   page's rotation, turned about the corner of its Rect: so it is looked at where it came to be, and put right.) */
+static void put_note(pdf_annot *a, fz_point at)
+{
+	fz_context *ctx = app.ctx;
+	fz_rect r = pdf_annot_rect(ctx, a), page = pdf_bound_page(ctx, pdf_annot_page(ctx, a), FZ_CROP_BOX), b;
+	float w = fz_clamp(r.x1 - r.x0, 10, 100), h = fz_clamp(r.y1 - r.y0, 10, 100);
+	at.x = fz_clamp(at.x, page.x0, fz_max(page.x0, page.x1 - 20));
+	at.y = fz_clamp(at.y, page.y0, fz_max(page.y0, page.y1 - 20));
+	r = fz_make_rect(at.x, at.y, at.x + w, at.y + h);
+	pdf_set_annot_rect(ctx, a, r);
+	pdf_update_annot(ctx, a);
+	b = pdf_bound_annot(ctx, a);
+	if (fz_abs(b.x0 - at.x) > 0.01f || fz_abs(b.y0 - at.y) > 0.01f)
+		pdf_set_annot_rect(ctx, a, fz_translate_rect(r, at.x - b.x0, at.y - b.y0));
+}
+
+/* The box other readers show an annotation's text in stands to its right. */
+static void put_popup(pdf_annot *a)
+{
+	fz_rect b = pdf_bound_annot(app.ctx, a);
+	pdf_set_annot_popup(app.ctx, a, fz_make_rect(b.x1 + 4, b.y0, b.x1 + 204, b.y0 + 100));
+}
+
+/* One change to an annotation of page `pageno` (its number among them; -1: a new one), as one step that can be undone. The step's name
+   has the page's number before it. `with` makes it part of the step before. The page is drawn again with what it has now, and
+   the title gets its star. The number of the annotation, or -1 if it could not be done (said along the top). */
+static int edit(int what, int pageno, int number, const char *text, fz_point at, int with)
+{
+	static const char *const names[] = { "highlight", "add note", "change text", "move note", "colour", "remove" };
+	fz_context *ctx = app.ctx;
+	pdf_document *pdf = the_pdf();
+	pdf_page *page = NULL;
+	pdf_annot *made = NULL, *a = NULL;
+	int begun = 0, done = -1, steps;
+	if (!annot_ok)
+	{
+		say(4000, have_doc ? annot_why : "No document");
+		return -1;
+	}
+	fz_var(page);
+	fz_var(made);
+	fz_var(begun);
+	fz_var(done);
+	fz_try(ctx)
+	{
+		char name[64];
+		int i = 0;
+		pdf_enable_journal(ctx, pdf);
+		page = pdf_load_page(ctx, pdf, pageno - 1);
+		for (a = pdf_first_annot(ctx, page); a && (number < 0 || i < number); a = pdf_next_annot(ctx, a))
+			i++;
+		if (number >= 0 && (!a || !is_ours(a)))
+			fz_throw(ctx, FZ_ERROR_ARGUMENT, "it is no longer there");
+		fz_snprintf(name, sizeof name, "%d %s", pageno, names[what]);
+		if (with)
+			pdf_begin_implicit_operation(ctx, pdf);
+		else
+			pdf_begin_operation(ctx, pdf, name);
+		begun = 1;
+		switch (what)
+		{
+		case EDIT_HIGHLIGHT:
+			a = made = pdf_create_annot(ctx, page, PDF_ANNOT_HIGHLIGHT);
+			pdf_set_annot_quad_points(ctx, a, sel_n, sel_quads);
+			pdf_set_annot_color(ctx, a, 3, colours[colour].rgb);
+			break;
+		case EDIT_NOTE:
+			a = made = pdf_create_annot(ctx, page, PDF_ANNOT_TEXT);
+			pdf_set_annot_color(ctx, a, 3, colours[colour].rgb);
+			pdf_set_annot_rect(ctx, a, fz_make_rect(0, 0, 20, 20));
+			put_note(a, at);
+			put_popup(a);
+			pdf_set_annot_contents(ctx, a, text);
+			break;
+		case EDIT_TEXT:
+			pdf_set_annot_contents(ctx, a, text);
+			if (text[0] && !pdf_dict_get(ctx, pdf_annot_obj(ctx, a), PDF_NAME(Popup)))
+				put_popup(a);
+			break;
+		case EDIT_MOVE:
+		{
+			/* (Its popup goes with it, if what the file says is one is.) */
+			fz_rect was = pdf_bound_annot(ctx, a), is;
+			pdf_obj *popup = pdf_dict_get(ctx, pdf_annot_obj(ctx, a), PDF_NAME(Popup));
+			put_note(a, at);
+			is = pdf_bound_annot(ctx, a);
+			if (pdf_name_eq(ctx, pdf_dict_get(ctx, popup, PDF_NAME(Subtype)), PDF_NAME(Popup)))
+				pdf_set_annot_popup(ctx, a, fz_translate_rect(pdf_annot_popup(ctx, a), is.x0 - was.x0, is.y0 - was.y0));
+			break;
+		}
+		case EDIT_COLOUR:
+			pdf_set_annot_color(ctx, a, 3, colours[colour].rgb);
+			break;
+		case EDIT_REMOVE:
+			/* (With the replies to it, which would otherwise stand there by themselves.) */
+			for (pdf_annot *r = pdf_first_annot(ctx, page), *next; r; r = next)
+			{
+				next = pdf_next_annot(ctx, r);
+				if (r != a && !pdf_objcmp(ctx, pdf_dict_get(ctx, pdf_annot_obj(ctx, r), PDF_NAME(IRT)), pdf_annot_obj(ctx, a)))
+					pdf_delete_annot(ctx, page, r);
+			}
+			pdf_delete_annot(ctx, page, a);
+			a = NULL;
+			break;
+		}
+		if (a)
+			pdf_update_annot(ctx, a);
+		pdf_end_operation(ctx, pdf);
+		begun = 0;
+		done = number < 0 ? i : number;
+	}
+	fz_always(ctx)
+	{
+		pdf_drop_annot(ctx, made);
+		fz_drop_page(ctx, (fz_page *)page);
+	}
+	fz_catch(ctx)
+	{
+		char doing[64];
+		fz_snprintf(doing, sizeof doing, "Cannot %s", names[what]);
+		say_caught(doing);
+		if (begun)
+		{
+			fz_try(ctx)
+				pdf_abandon_operation(ctx, pdf);
+			fz_catch(ctx)
+				fz_ignore_error(ctx);
+		}
+	}
+	changed = pdf_undoredo_state(ctx, pdf, &steps) > 0;
+	have_sel = 0;
+	if (pageno == app.pageno)
+		pdfapp_reloadpage(&app);
+	dirty = 1;
+	if (done >= 0 && unwritable && !told)
+	{
+		told = 1;
+		say(8000, "This file cannot be written: Save as, on the menu, keeps the annotations in another");
+	}
+	return done;
+}
+
+/* The last change taken back, or put back: the page it was on is shown. */
+static void undo(int redo)
+{
+	fz_context *ctx = app.ctx;
+	pdf_document *pdf = the_pdf();
+	int steps = 0, at = pdf ? pdf_undoredo_state(ctx, pdf, &steps) : 0;
+	if (redo ? at >= steps : at <= 0)
+	{
+		say(3000, redo ? "Nothing to redo" : "Nothing to undo");
+		return;
+	}
+	fz_try(ctx)
+	{
+		const char *name = pdf_undoredo_step(ctx, pdf, redo ? at : at - 1), *what = name ? strchr(name, ' ') : NULL;
+		char text[128];
+		int page = name ? atoi(name) : app.pageno;
+		fz_snprintf(text, sizeof text, "%s:%s", redo ? "Redone" : "Undone", what ? what : "");
+		if (redo)
+			pdf_redo(ctx, pdf);
+		else
+			pdf_undo(ctx, pdf);
+		have_sel = 0;
+		if (page != app.pageno)
+			pdfapp_gotopage(&app, page);
+		else
+			pdfapp_reloadpage(&app);
+		say(3000, text);
+	}
+	fz_catch(ctx)
+		say_caught(redo ? "Cannot redo" : "Cannot undo");
+	changed = pdf_undoredo_state(ctx, pdf, &steps) > 0;
+	marks_stale = dirty = 1;
+	wintitle_again();
+}
+
+/* ---- The box a note's text is in ---- */
+
+/* Shown over the page beside what it belongs to: a line with whose it is and Remove, and the text (textbox.c). The
+   annotation is known by its page and its number there; a new note (-1) is made only when the box closes with something in it. */
+static struct
+{
+	textbox *tb;                /* NULL: no box */
+	int page, annot, note;
+	int fresh;                  /* the highlight was made just now: its comment is part of the same step */
+	int fixed;                  /* only to be read */
+	fz_rect at;                 /* what it is beside, on the page */
+	char *was;                  /* the text as it opened */
+	char author[160];
+	SDL_Rect r;                 /* where it is in the window */
+	int remove_x;               /* where Remove begins in its first line */
+} box;
+
+/* Closed, with what was typed kept (else as if it had not been). */
+static void box_close(int keep)
+{
+	fz_context *ctx = app.ctx;
+	textbox *tb = box.tb;
+	char *text = NULL;
+	if (!tb)
+		return;
+	box.tb = NULL;
+	dirty = 1;
+	if (grab == GRAB_BOX)
+		grab = GRAB_NONE;
+	fz_var(text);
+	fz_try(ctx)
+		text = tb_text(ctx, tb);
+	fz_catch(ctx)
+		say_caught("Cannot keep the text");
+	tb_drop(ctx, tb);
+	if (keep && !box.fixed && text && strcmp(text, box.was))
+	{
+		if (box.annot >= 0)
+			edit(EDIT_TEXT, box.page, box.annot, text, fz_make_point(0, 0), box.fresh);
+		else if (text[strspn(text, " \t\n")])
+			edit(EDIT_NOTE, box.page, -1, text, fz_make_point(box.at.x0, box.at.y0), 0);
+	}
+	fz_free(ctx, text);
+	fz_free(ctx, box.was);
+	box.was = NULL;
+}
+
+#define BOX_TEXT 13             /* the size of its letters, in the desktop's pixels */
+
+/* Opened on an annotation of the page shown (its number), or for a new note at a place. */
+static void box_open(int annot, fz_point at, int fresh)
+{
+	fz_context *ctx = app.ctx;
+	textbox *tb = NULL;
+	box_close(1);
+	fz_var(tb);
+	fz_try(ctx)
+	{
+		pdf_page *page = shown_page();
+		pdf_annot *a = page && annot >= 0 ? pdf_first_annot(ctx, page) : NULL;
+		const char *text = "", *author = "";
+		int cut, flags = 0;
+		for (int i = 0; a && i < annot; i++)
+			a = pdf_next_annot(ctx, a);
+		if (annot >= 0 && !a)
+			fz_throw(ctx, FZ_ERROR_ARGUMENT, "it is no longer there");
+		box.note = 1;
+		box.at = fz_make_rect(at.x, at.y, at.x + 16, at.y + 16);
+		if (a)
+		{
+			text = pdf_annot_contents(ctx, a);
+			box.note = is_note(a);
+			box.at = pdf_bound_annot(ctx, a);
+			flags = pdf_annot_flags(ctx, a);
+			if (pdf_dict_get(ctx, pdf_annot_obj(ctx, a), PDF_NAME(T)))
+				author = pdf_annot_author(ctx, a);
+		}
+		one_line(box.author, sizeof box.author, author);
+		box.fixed = !annot_ok || (flags & (PDF_ANNOT_IS_READ_ONLY | PDF_ANNOT_IS_LOCKED_CONTENTS));
+		tb = tb_new(ctx, the_font(), text ? text : "", box.fixed, &cut);
+		if (cut)
+		{
+			/* (It is not to be saved short.) */
+			tb_drop(ctx, tb);
+			tb = NULL;
+			tb = tb_new(ctx, the_font(), text, box.fixed = 1, &cut);
+			say(6000, "This text is too long to be changed here: its beginning is shown");
+		}
+		box.was = tb_text(ctx, tb);
+		tb_layout(ctx, tb, px(220), BOX_TEXT * density);
+	}
+	fz_catch(ctx)
+	{
+		tb_drop(ctx, tb);
+		say_caught("Cannot open the note");
+		return;
+	}
+	box.tb = tb;
+	box.annot = annot;
+	box.page = app.pageno;
+	box.fresh = fresh;
+	have_sel = 0;
+	dirty = 1;
+}
+
+/* A rectangle of the page as the window's pixels (kept to numbers that are safe to draw with, whatever a PDF says). */
+static SDL_Rect in_window(fz_rect r)
+{
+	fz_irect b = fz_pixmap_bbox(app.ctx, app.image);
+	r = fz_transform_rect(r, view_ctm());
+	float x0 = fz_clamp(r.x0 - b.x0 + app.panx, -30000, 30000), y0 = fz_clamp(r.y0 - b.y0 + app.pany, -30000, 30000);
+	float x1 = fz_clamp(r.x1 - b.x0 + app.panx, -30000, 30000), y1 = fz_clamp(r.y1 - b.y0 + app.pany, -30000, 30000);
+	if (!(x0 <= x1 && y0 <= y1))
+		x0 = x1 = y0 = y1 = 0;
+	SDL_Rect to = { (int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0) };
+	return to;
+}
+
+static void draw_box(SDL_Surface *to)
+{
+	fz_context *ctx = app.ctx;
+	fz_pixmap *pix = NULL;
+	int pad = px(8), head = px(26), edge = fz_maxi(1, px(1)), lead = (int)(BOX_TEXT * 1.35f * density + 1);
+	int w = fz_mini(px(250), app.winw - px(8)), h, lines;
+	SDL_Rect by = in_window(box.at);
+	if (w < px(60) || box.page != app.pageno)
+		return;
+	fz_var(pix);
+	fz_try(ctx)
+	{
+		lines = tb_layout(ctx, box.tb, w - 2 * pad - px(6), BOX_TEXT * density);
+		lines = fz_clampi(lines, 3, fz_clampi((app.winh - head - 2 * pad) / lead, 1, 12));
+		h = head + 2 * pad + lines * lead;
+		/* Under what it belongs to, or over it, and always on the window. */
+		box.r.x = fz_clampi(by.x, px(4), fz_maxi(px(4), app.winw - w - px(4)));
+		box.r.y = by.y + by.h + px(6);
+		if (box.r.y + h > app.winh && by.y - h - px(6) >= 0)
+			box.r.y = by.y - h - px(6);
+		box.r.y = fz_clampi(box.r.y, 0, fz_maxi(0, app.winh - h));
+		box.r.w = w;
+		box.r.h = h;
+		pix = fz_new_pixmap(ctx, fz_device_rgb(ctx), w, h, NULL, 0);
+		tb_fill(ctx, pix, fz_make_irect(0, 0, w, h), 0x807850);
+		tb_fill(ctx, pix, fz_make_irect(edge, edge, w - edge, head), 0xf0e4a8);
+		tb_fill(ctx, pix, fz_make_irect(edge, head, w - edge, h - edge), 0xfffce8);
+		box.remove_x = w;
+		if (!box.fixed && box.annot >= 0)
+			box.remove_x = w - pad - words(ctx, pix, "Remove", -pad, head, w, 0x7a1010);
+		words(ctx, pix, box.author[0] ? box.author : box.note ? "Note" : "Comment", pad, head, box.remove_x - pad, 0x403c20);
+		tb_draw(ctx, box.tb, pix, fz_make_irect(pad, head + pad, w - pad - px(6), head + pad + lines * lead));
+		put_pixmap(to, pix, box.r.x, box.r.y);
+	}
+	fz_always(ctx)
+		fz_drop_pixmap(ctx, pix);
+	fz_catch(ctx)
+		fz_ignore_error(ctx);
+}
+
+static int in_box(int x, int y)
+{
+	return box.tb && x >= box.r.x && x < box.r.x + box.r.w && y >= box.r.y && y < box.r.y + box.r.h;
+}
+
+static void box_remove(void)
+{
+	int annot = box.annot, page = box.page;
+	box_close(0);
+	if (annot >= 0)
+		edit(EDIT_REMOVE, page, annot, NULL, fz_make_point(0, 0), 0);
+}
+
+/* A press in the box (or, held, the pointer moved): Remove, or the caret, or text selected. */
+static void box_press(int clicks, int extend)
+{
+	int x = mouse_x - box.r.x, y = mouse_y - box.r.y, head = px(26);
+	if (!extend && y < head)
+	{
+		grab = GRAB_DEAD;
+		if (x >= box.remove_x)
+			box_remove();
+		return;
+	}
+	tb_press(box.tb, x - px(8), y - head - px(8), clicks, extend);
+	dirty = 1;
+}
+
+/* A key while the box is open: all are its own but those that save, and Escape. */
+static void box_key(SDL_Keycode k, int mods)
+{
+	fz_context *ctx = app.ctx;
+	if (k == SDLK_ESCAPE)
+		box_close(0);
+	else if ((mods & 4) && (k == SDLK_s || k == SDLK_RETURN || k == SDLK_KP_ENTER))
+	{
+		box_close(1);
+		if (k == SDLK_s)
+			save(NULL);
+	}
+	else
+	{
+		fz_try(ctx)
+			tb_key(ctx, box.tb, k, mods);
+		fz_catch(ctx)
+			say_caught("Cannot change the text");
+		dirty = 1;
+	}
+}
+
+static void box_type(const char *text)
+{
+	fz_context *ctx = app.ctx;
+	fz_try(ctx)
+	{
+		tb_insert(ctx, box.tb, text);
+		tb_key(ctx, box.tb, 0, 0); /* (the caret brought into view) */
+	}
+	fz_catch(ctx)
+		say_caught("Cannot change the text");
+	dirty = 1;
+}
+
+/* ---- What select does on the page ---- */
+
+/* Highlight: a Highlight annotation of the text selected, with the box for its comment open. */
+static void highlight(void)
+{
+	int made;
+	if (annot_ok && !(have_sel && sel_page == app.pageno))
+	{
+		say(4000, "Drag across the text to highlight it");
+		return;
+	}
+	made = edit(EDIT_HIGHLIGHT, app.pageno, -1, NULL, fz_make_point(0, 0), 0);
+	if (made >= 0)
+		box_open(made, fz_make_point(0, 0), 1);
+}
+
+static void new_note(fz_point at)
+{
+	if (annot_ok)
+		box_open(-1, at, 0);
+	else
+		say(4000, annot_why);
+}
+
+/* The pointer over the page where pdfapp has the plain one: a hand over what opens, the text's over text. */
+static int pointer_over(void)
+{
+	struct spot s;
+	fz_point p, on;
+	if (in_box(mouse_x, mouse_y))
+		return mouse_y - box.r.y >= px(26) ? CARET : mouse_x - box.r.x >= box.remove_x ? HAND : ARROW;
+	if (!on_page(mouse_x, mouse_y) || app.ispanning || app.iscopying)
+		return ARROW;
+	p = page_point(mouse_x, mouse_y);
+	s = spot_at(p);
+	return s.annot >= 0 && (s.note || s.text) ? HAND : text_near(p, &on) ? CARET : ARROW;
+}
+
+/* Select went down on the page: what a drag from here will do is settled now, and what a click does when it is let go. */
+static void page_press(int clicks, int shift)
+{
+	int closed = box.tb != NULL;
+	fz_point on;
+	box_close(1);
+	press_x = mouse_x;
+	press_y = mouse_y;
+	press_clicks = clicks;
+	press_shift = shift;
+	press_closed = closed;
+	moved = 0;
+	press_page = app.pageno;
+	press_link = 0;
+	press_spot.annot = -1;
+	if (have_sel)
+		have_sel = 0, dirty = 1;
+	grab = GRAB_PAGE;
+	if (on_page(mouse_x, mouse_y) && !app.presentation_mode)
+	{
+		press_at = page_point(mouse_x, mouse_y);
+		press_spot = spot_at(press_at);
+		press_link = link_at(press_at);
+		if (press_spot.note && press_spot.annot >= 0 && !shift)
+			grab = GRAB_NOTE;
+		else if (text_near(press_at, &on) || shift)
+			grab = GRAB_TEXT;
+		else if (closed && press_link)
+			grab = GRAB_DEAD;
+	}
+	if (grab == GRAB_PAGE)
+		on_mouse(mouse_x, mouse_y, 1, modifiers() & ~1, 1);
+}
+
+/* The pointer moved with select held on the page. */
+static void page_drag(void)
+{
+	if (!moved && abs(mouse_x - press_x) < px(4) && abs(mouse_y - press_y) < px(4))
+	{
+		if (grab == GRAB_PAGE)
+			on_mouse(mouse_x, mouse_y, 0, modifiers(), 0);
+		return;
+	}
+	if (!moved && grab == GRAB_NOTE && (!annot_ok || (press_spot.flags & (PDF_ANNOT_IS_LOCKED | PDF_ANNOT_IS_READ_ONLY))))
+	{
+		say(4000, annot_ok ? "This note is locked" : annot_why);
+		grab = GRAB_DEAD;
+	}
+	moved = 1;
+	if (grab == GRAB_PAGE)
+		on_mouse(mouse_x, mouse_y, 0, modifiers(), 0);
+	else if (grab == GRAB_TEXT)
+		select_between(press_at, page_point(mouse_x, mouse_y));
+	dirty = 1;
+}
+
+/* Where a note being dragged would be let go: its top left. */
+static fz_point note_to(void)
+{
+	fz_point p = page_point(mouse_x, mouse_y);
+	return fz_make_point(press_spot.at.x0 + p.x - press_at.x, press_spot.at.y0 + p.y - press_at.y);
+}
+
+/* Select let go. */
+static void page_release(void)
+{
+	int was = grab;
+	grab = GRAB_NONE;
+	if (was == GRAB_PAGE)
+		on_mouse(mouse_x, mouse_y, 1, modifiers() & ~1, -1);
+	if (was == GRAB_DEAD || was == GRAB_NONE || app.presentation_mode)
+		return;
+	if (moved)
+	{
+		clicked = 0;
+		if (was == GRAB_NOTE)
+			edit(EDIT_MOVE, app.pageno, press_spot.annot, NULL, note_to(), 0);
+		else if (was == GRAB_TEXT && (press_shift || !annot_ok))
+		{
+			take_text();
+			if (!press_shift && !told)
+			{
+				char text[256];
+				told = 1;
+				fz_snprintf(text, sizeof text, "%s: the text is selected, and copied", annot_why);
+				say(6000, text);
+			}
+		}
+		else if (was == GRAB_TEXT && have_sel)
+			highlight();
+		return;
+	}
+	/* A click. The second of two counts as one only if the first did nothing. */
+	int second = press_clicks == 2 && clicked;
+	clicked = 0;
+	if (press_shift || app.pageno != press_page || !on_page(press_x, press_y))
+		return;
+	if (press_spot.annot >= 0 && (press_spot.note || press_spot.text || second))
+		box_open(press_spot.annot, press_at, 0);
+	else if (press_link)
+	{
+		/* (pdfapp follows it at the press. Where that was held back, for a drag from there might have been a highlight, it has it now.) */
+		if (was == GRAB_TEXT && !press_closed)
+		{
+			on_mouse(press_x, press_y, 1, 0, 1);
+			on_mouse(press_x, press_y, 1, 0, -1);
+		}
+	}
+	else if (second)
+		new_note(press_at);
+	else
+		clicked = press_clicks == 1;
+}
+
+/* A part of the window coloured: by a colour as a highlighter's pen (what is dark stays dark), or (rgb NULL) inverted. */
+static void tint(SDL_Surface *to, SDL_Rect r, const float *rgb)
+{
+	SDL_Rect page = { fz_maxi(0, app.panx), fz_maxi(0, app.pany), 0, 0 };
+	page.w = fz_mini(app.winw, app.panx + app.imgw) - page.x;
+	page.h = fz_mini(app.winh, app.pany + app.imgh) - page.y;
+	if (to->format->BytesPerPixel != 4 || !SDL_IntersectRect(&r, &page, &r))
+		return;
+	int shift[3] = { to->format->Rshift, to->format->Gshift, to->format->Bshift };
+	int by[3] = { 0, 0, 0 };
+	for (int i = 0; rgb && i < 3; i++)
+		by[i] = (int)(rgb[i] * 256);
+	for (int y = r.y; y < r.y + r.h; y++)
+	{
+		Uint32 *d = (Uint32 *)((Uint8 *)to->pixels + (size_t)y * to->pitch) + r.x;
+		for (int x = 0; x < r.w; x++, d++)
+		{
+			Uint32 made = 0;
+			for (int i = 0; i < 3; i++)
+			{
+				Uint32 v = *d >> shift[i] & 255;
+				made |= (rgb ? v * by[i] >> 8 : 255 - v) << shift[i];
+			}
+			*d = made;
+		}
+	}
+}
+
+/* Over the page: the text selected (in the highlight's colour while the drag will make one), the marks of highlights that
+   have a comment, a note on its way, and the box. */
+static void draw_annotating(SDL_Surface *to)
+{
+	const float *pen = grab == GRAB_TEXT && annot_ok && !press_shift ? colours[colour].rgb : NULL;
+	if (have_sel && sel_page != app.pageno)
+		have_sel = 0;
+	for (int i = 0; have_sel && i < sel_n; i++)
+		tint(to, in_window(fz_rect_from_quad(sel_quads[i])), pen);
+	if (marks_stale)
+		find_marks();
+	for (int i = 0; i < marks_n; i++)
+	{
+		/* A small balloon. */
+		SDL_Rect at = in_window(fz_make_rect(marks[i].x, marks[i].y, marks[i].x, marks[i].y));
+		SDL_Rect edge = { at.x - px(5), at.y - px(6), px(11), px(9) }, tail = { at.x - px(3), at.y + px(3), px(3), px(3) };
+		SDL_Rect in = { edge.x + px(1), edge.y + px(1), edge.w - px(2), edge.h - px(2) };
+		if (at.x < 0 || at.x >= app.winw)
+			continue;
+		SDL_FillRect(to, &edge, SDL_MapRGB(to->format, 0x60, 0x50, 0x10));
+		SDL_FillRect(to, &tail, SDL_MapRGB(to->format, 0x60, 0x50, 0x10));
+		SDL_FillRect(to, &in, SDL_MapRGB(to->format, 0xff, 0xf0, 0xa0));
+	}
+	/* A note being dragged, or one the box is open for that is not made yet. */
+	if ((grab == GRAB_NOTE && moved) || (box.tb && box.annot < 0 && box.page == app.pageno))
+	{
+		fz_point p = grab == GRAB_NOTE ? note_to() : fz_make_point(box.at.x0, box.at.y0);
+		SDL_Rect r = in_window(fz_make_rect(p.x, p.y, p.x + 16, p.y + 16)), in = { r.x + px(1), r.y + px(1), r.w - px(2), r.h - px(2) };
+		const float *rgb = grab == GRAB_NOTE ? press_spot.rgb : colours[colour].rgb;
+		SDL_FillRect(to, &r, SDL_MapRGB(to->format, 0, 0, 0));
+		SDL_FillRect(to, &in, SDL_MapRGB(to->format, (Uint8)(rgb[0] * 255), (Uint8)(rgb[1] * 255), (Uint8)(rgb[2] * 255)));
+	}
+	if (box.tb)
+		draw_box(to);
 }
 
 /* Save (to NULL: the file itself) or Save as. An incremental save where MuPDF can make one: into the file
@@ -1030,6 +1788,12 @@ static void show_note(int x, int y)
    renamed. Then the document is opened again from what was written, at the same page. 1 if it was saved. */
 static int save(const char *to)
 {
+	box_close(1);
+	if (!to && changed && unwritable)
+	{
+		ask(THEN_NOTHING);
+		return 0;
+	}
 	fz_context *ctx = app.ctx;
 	pdf_document *pdf = the_pdf();
 	pdf_write_options opts = pdf_default_write_options;
@@ -1098,30 +1862,48 @@ static int save(const char *to)
 }
 
 /* Something is not saved and the window is to close, or another file to open: asked with a menu, Save,
-   Discard or Cancel (dismissed, it is Cancel). */
+   Discard or Cancel (dismissed, it is Cancel). For a file that cannot be written Save is Save as, with a field for the
+   name; and that is asked for Save alone too. */
+enum { ASK_SAVE, ASK_SAVE_PATH, ASK_DISCARD, ASK_CANCEL };
+
 static void ask(int what)
 {
+	static char path[PATH_MAX];
+	const char *base = strrchr(app.docpath, '/');
+	/* (Offered in the home directory: where it is now cannot be written, as like as not.) */
+	const char *home = getenv("HOME");
+	fz_snprintf(path, sizeof path, "%s/%s", home && home[0] ? home : "/home", base ? base + 1 : app.docpath);
 	SDL_OSSYS_MenuEntry entries[] = {
-		{ "Save", -1, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
-		{ "Discard", -1, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
-		{ "Cancel", -1, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
+		[ASK_SAVE] = { unwritable ? "Save as" : "Save", -1, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
+		[ASK_SAVE_PATH] = { "", ASK_SAVE, path, SDL_FALSE, SDL_FALSE, SDL_FALSE },
+		[ASK_DISCARD] = { "Discard", -1, NULL, what == THEN_NOTHING ? SDL_TRUE : SDL_FALSE, SDL_FALSE, SDL_FALSE },
+		[ASK_CANCEL] = { "Cancel", -1, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
 	};
+	int n = SDL_arraysize(entries);
+	if (!unwritable)
+	{
+		/* (No field: Save is chosen itself. What follows it moves up.) */
+		memmove(entries + ASK_SAVE_PATH, entries + ASK_DISCARD, 2 * sizeof entries[0]);
+		n--;
+	}
 	then = what;
 	menu_shown = MENU_ASK;
-	say(8000, "The annotations are not saved: Save, Discard or Cancel");
-	if (SDL_OSSYS_ShowMenu("Not saved", entries, SDL_arraysize(entries)) != 0)
+	say(8000, unwritable ? "This file cannot be written: Save as another, or Cancel" : "The annotations are not saved: Save, Discard or Cancel");
+	if (SDL_OSSYS_ShowMenu("Not saved", entries, n) != 0)
 		say(4000, SDL_GetError());
 }
 
 static void want(char *path);
 
-/* The question's answer: 0 Save, 1 Discard, 2 Cancel. */
-static void answered(int answer)
+/* The question's answer. */
+static void answered(int answer, const char *path)
 {
 	int what = then;
 	then = THEN_NOTHING;
 	message_until = 1;
-	if (answer == 0 ? !save(NULL) : answer != 1)
+	if (!unwritable && answer > ASK_SAVE)
+		answer++;
+	if (answer == ASK_SAVE || (answer == ASK_SAVE_PATH && path && path[0]) ? !save(answer == ASK_SAVE ? NULL : path) : answer != ASK_DISCARD)
 		what = THEN_NOTHING;
 	else
 		changed = 0;
@@ -1137,43 +1919,37 @@ static void answered(int answer)
 }
 
 /* The window's menu: Open, with a field for a path (the desktop has no file chooser: a file is
-   dropped on the window, or its path typed here), Save and Save as (a field for a path), Highlight, Add note
-   with a field for its text (over a note or a highlight: Note, with its text to change) and Remove, Zoom,
-   Print, and Quit. Shown for a place in the window, where the menu button went down. */
-enum { MENU_OPEN, MENU_OPEN_PATH, MENU_SAVE, MENU_SAVE_AS, MENU_SAVE_PATH, MENU_HIGHLIGHT, MENU_NOTE, MENU_NOTE_TEXT, MENU_REMOVE,
-	MENU_ZOOM, MENU_ZOOM_IN, MENU_ZOOM_OUT, MENU_ACTUAL, MENU_FIT_WIDTH, MENU_FIT_PAGE, MENU_PRINT, MENU_QUIT };
+   dropped on the window, or its path typed here), Save and Save as (a field for a path), Undo and Redo, Highlight, Add note
+   (over a note or a highlight: its text, which opens in the box) and Remove, Colour (what is highlighted from now on, and
+   what the menu is over), Zoom, Print, and Quit. Shown for a place in the window, where the menu button went down. */
+enum { MENU_OPEN, MENU_OPEN_PATH, MENU_SAVE, MENU_SAVE_AS, MENU_SAVE_PATH, MENU_UNDO, MENU_REDO, MENU_HIGHLIGHT, MENU_NOTE, MENU_REMOVE,
+	MENU_COLOUR, MENU_COLOURS, MENU_ZOOM = MENU_COLOURS + nelem(colours), MENU_ZOOM_IN, MENU_ZOOM_OUT, MENU_ACTUAL, MENU_FIT_WIDTH, MENU_FIT_PAGE, MENU_PRINT, MENU_QUIT };
 
 static void show_menu(int x, int y)
 {
 	static char dir[PATH_MAX], path[PATH_MAX];
 	const char *note = "Add note", *remove = "Remove";
-	int is_pdf = the_pdf() != NULL;
+	int is_pdf = the_pdf() != NULL, at = 0, steps = 0;
 	while (waitpid(-1, NULL, WNOHANG) > 0) {} /* (lpr, or a link's browse, done since) */
+	box_close(1);
 	menu_shown = MENU_WINDOW;
 	menu_page = app.pageno;
 	menu_annot = -1;
 	menu_on_page = annot_ok && on_page(x, y);
-	note_was[0] = 0;
 	fz_strlcpy(path, have_doc && app.docpath ? app.docpath : "", sizeof path);
+	if (is_pdf)
+		at = pdf_undoredo_state(app.ctx, the_pdf(), &steps);
 	if (menu_on_page)
 	{
-		fz_context *ctx = app.ctx;
-		pdf_page *page = pdf_page_from_fz_page(ctx, app.page);
 		menu_point = page_point(x, y);
-		fz_try(ctx)
+		struct spot s = spot_at(menu_point);
+		menu_annot = s.annot;
+		if (s.annot >= 0)
 		{
-			pdf_annot *a = page ? annot_at(page, menu_point, &menu_annot) : NULL;
-			if (a)
-			{
-				one_line(note_was, sizeof note_was, pdf_annot_contents(ctx, a));
-				note = "Note";
-				remove = pdf_annot_type(ctx, a) == PDF_ANNOT_TEXT ? "Remove note" : "Remove highlight";
-			}
-		}
-		fz_catch(ctx)
-		{
-			fz_ignore_error(ctx);
-			menu_annot = -1;
+			note = s.note ? "Edit note" : s.text ? "Edit comment" : "Add comment";
+			remove = s.note ? "Remove note" : "Remove highlight";
+			if (s.flags & (PDF_ANNOT_IS_LOCKED | PDF_ANNOT_IS_READ_ONLY))
+				menu_annot = -2; /* (locked: its text may be read) */
 		}
 	}
 	const char *slash = have_doc && app.docpath ? strrchr(app.docpath, '/') : NULL;
@@ -1187,10 +1963,12 @@ static void show_menu(int x, int y)
 		[MENU_SAVE] = { "Save", -1, NULL, changed ? SDL_FALSE : SDL_TRUE, SDL_FALSE, SDL_FALSE },
 		[MENU_SAVE_AS] = { "Save as", -1, NULL, is_pdf ? SDL_FALSE : SDL_TRUE, SDL_FALSE, SDL_TRUE },
 		[MENU_SAVE_PATH] = { "", MENU_SAVE_AS, path, SDL_FALSE, SDL_FALSE, SDL_FALSE },
+		[MENU_UNDO] = { "Undo", -1, NULL, at > 0 ? SDL_FALSE : SDL_TRUE, SDL_FALSE, SDL_FALSE },
+		[MENU_REDO] = { "Redo", -1, NULL, at < steps ? SDL_FALSE : SDL_TRUE, SDL_FALSE, SDL_TRUE },
 		[MENU_HIGHLIGHT] = { "Highlight", -1, NULL, annot_ok && have_sel && sel_page == app.pageno ? SDL_FALSE : SDL_TRUE, SDL_FALSE, SDL_FALSE },
 		[MENU_NOTE] = { note, -1, NULL, menu_on_page ? SDL_FALSE : SDL_TRUE, SDL_FALSE, SDL_FALSE },
-		[MENU_NOTE_TEXT] = { "", MENU_NOTE, note_was, SDL_FALSE, SDL_FALSE, SDL_FALSE },
-		[MENU_REMOVE] = { remove, -1, NULL, menu_annot >= 0 ? SDL_FALSE : SDL_TRUE, SDL_FALSE, SDL_TRUE },
+		[MENU_REMOVE] = { remove, -1, NULL, menu_annot >= 0 ? SDL_FALSE : SDL_TRUE, SDL_FALSE, SDL_FALSE },
+		[MENU_COLOUR] = { "Colour", -1, NULL, annot_ok ? SDL_FALSE : SDL_TRUE, SDL_FALSE, SDL_TRUE },
 		[MENU_ZOOM] = { "Zoom", -1, NULL, have_doc ? SDL_FALSE : SDL_TRUE, SDL_FALSE, SDL_FALSE },
 		[MENU_ZOOM_IN] = { "Zoom in", MENU_ZOOM, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
 		[MENU_ZOOM_OUT] = { "Zoom out", MENU_ZOOM, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
@@ -1200,8 +1978,39 @@ static void show_menu(int x, int y)
 		[MENU_PRINT] = { "Print", -1, NULL, have_doc ? SDL_FALSE : SDL_TRUE, SDL_FALSE, SDL_FALSE },
 		[MENU_QUIT] = { "Quit", -1, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
 	};
+	for (int i = 0; i < (int)nelem(colours); i++)
+		entries[MENU_COLOURS + i] = (SDL_OSSYS_MenuEntry){ colours[i].name, MENU_COLOUR, NULL, SDL_FALSE, i == colour ? SDL_TRUE : SDL_FALSE, SDL_FALSE };
 	if (SDL_OSSYS_ShowMenu("PDF", entries, SDL_arraysize(entries)) != 0)
 		say(3000, SDL_GetError());
+}
+
+/* The menu in the box: the clipboard (a finger has no keys for it), and Remove. */
+enum { BOX_CUT, BOX_COPY, BOX_PASTE, BOX_ALL, BOX_REMOVE };
+
+static void show_box_menu(void)
+{
+	SDL_bool fixed = box.fixed ? SDL_TRUE : SDL_FALSE;
+	SDL_OSSYS_MenuEntry entries[] = {
+		[BOX_CUT] = { "Cut", -1, NULL, fixed, SDL_FALSE, SDL_FALSE },
+		[BOX_COPY] = { "Copy", -1, NULL, SDL_FALSE, SDL_FALSE, SDL_FALSE },
+		[BOX_PASTE] = { "Paste", -1, NULL, fixed, SDL_FALSE, SDL_FALSE },
+		[BOX_ALL] = { "Select all", -1, NULL, SDL_FALSE, SDL_FALSE, SDL_TRUE },
+		[BOX_REMOVE] = { box.note ? "Remove note" : "Remove highlight", -1, NULL, fixed || box.annot < 0 ? SDL_TRUE : SDL_FALSE, SDL_FALSE, SDL_FALSE },
+	};
+	menu_shown = MENU_BOX;
+	if (SDL_OSSYS_ShowMenu(box.note ? "Note" : "Comment", entries, SDL_arraysize(entries)) != 0)
+		say(3000, SDL_GetError());
+}
+
+static void box_menu(int chosen)
+{
+	static const SDL_Keycode keys[] = { SDLK_x, SDLK_c, SDLK_v, SDLK_a };
+	if (!box.tb)
+		return;
+	if (chosen == BOX_REMOVE)
+		box_remove();
+	else if (chosen >= 0 && chosen < (int)nelem(keys))
+		box_key(keys[chosen], 4);
 }
 
 static void want(char *path)
@@ -1217,6 +2026,12 @@ static void want(char *path)
    screen, but never past the end of the page in one notch, nor turns two. (With Ctrl it zooms: once.) */
 static void wheel(int button)
 {
+	if (in_box(mouse_x, mouse_y) && (button == 4 || button == 5))
+	{
+		tb_scroll(box.tb, button == 4 ? -2 : 2);
+		dirty = 1;
+		return;
+	}
 	int steps = (modifiers() & 4) ? 1 : (int)(density + 0.5f);
 	if (modifiers() & 4)
 		fit = FIT_NONE;
@@ -1229,6 +2044,48 @@ static void wheel(int button)
 	}
 }
 
+/* A small part of a notch, as a finger or a touchpad gives them: the page goes as far as the finger (a notch is 100 of the
+   desktop's pixels). At its end, a notch more turns the page: once, until the finger has rested. */
+static void fine_wheel(float dx, float dy)
+{
+	static float beyond;
+	static Uint32 last, turned;
+	Uint32 now = SDL_GetTicks();
+	int x = app.panx, y = app.pany, step = (int)SDL_roundf(dy * 100 * density);
+	if (now - last > 400)
+		beyond = turned = 0;
+	last = now;
+	if (!have_doc)
+		return;
+	if (in_box(mouse_x, mouse_y))
+	{
+		beyond += dy;
+		if (fz_abs(beyond) >= 0.2f)
+		{
+			tb_scroll(box.tb, beyond > 0 ? -1 : 1);
+			beyond = 0;
+			dirty = 1;
+		}
+		return;
+	}
+	if (app.imgw > app.winw)
+		app.panx = fz_clampi(x - (int)SDL_roundf(dx * 100 * density), app.winw - app.imgw, 0);
+	if (app.imgh > app.winh)
+		app.pany = fz_clampi(y + step, app.winh - app.imgh, 0);
+	if (app.pany != y || step == 0 || beyond * dy < 0)
+		beyond = 0;
+	else
+		beyond += dy;
+	if (app.panx != x || app.pany != y)
+		dirty = 1;
+	if (fz_abs(beyond) >= 1 && !turned)
+	{
+		turned = 1;
+		wheel(beyond > 0 ? 4 : 5);
+		beyond = 0;
+	}
+}
+
 static void on_event(const SDL_Event *e)
 {
 	int c = 0;
@@ -1237,8 +2094,14 @@ static void on_event(const SDL_Event *e)
 		char *text = e->user.data1;
 		if (menu_shown == MENU_ASK)
 		{
+			answered(e->user.code, text);
 			SDL_free(text);
-			answered(e->user.code);
+			return;
+		}
+		if (menu_shown == MENU_BOX)
+		{
+			SDL_free(text);
+			box_menu(e->user.code);
 			return;
 		}
 		if (e->user.code == MENU_OPEN_PATH && text && text[0])
@@ -1259,24 +2122,31 @@ static void on_event(const SDL_Event *e)
 					save(text);
 				break;
 			case MENU_HIGHLIGHT: highlight(); break;
-			case MENU_NOTE_TEXT:
-				/* (A new note needs some text. One there already: its text as typed, unless that is what it showed.) */
-				if (menu_page != app.pageno)
+			case MENU_UNDO: undo(0); break;
+			case MENU_REDO: undo(1); break;
+			case MENU_NOTE:
+				if (menu_page != app.pageno || !menu_on_page)
 					break;
-				if (menu_annot >= 0 ? strcmp(text ? text : "", note_was) != 0 : text && text[0])
-				{
-					if (menu_annot >= 0)
-						change_annot(text ? text : "");
-					else if (menu_on_page)
-						add_note(menu_point, text);
-				}
+				if (menu_annot == -2)
+					menu_annot = spot_at(menu_point).annot;
+				if (menu_annot >= 0)
+					box_open(menu_annot, menu_point, 0);
+				else
+					new_note(menu_point);
 				break;
-			case MENU_REMOVE: change_annot(NULL); break;
+			case MENU_REMOVE: edit(EDIT_REMOVE, menu_page, menu_annot, NULL, menu_point, 0); break;
 			case MENU_ZOOM_IN: on_key('+', 0); break;
 			case MENU_ZOOM_OUT: on_key('-', 0); break;
 			case MENU_ACTUAL: on_key('z', 0); break;
 			case MENU_FIT_WIDTH: on_key('W', 0); break;
 			case MENU_FIT_PAGE: on_key('Z', 0); break;
+			default:
+				if (e->user.code >= MENU_COLOURS && e->user.code < MENU_ZOOM)
+				{
+					colour = e->user.code - MENU_COLOURS;
+					if (menu_annot >= 0)
+						edit(EDIT_COLOUR, menu_page, menu_annot, NULL, menu_point, 0);
+				}
 			}
 		SDL_free(text);
 		return;
@@ -1318,17 +2188,25 @@ static void on_event(const SDL_Event *e)
 		/* (Shift as the events have it: with several waiting, SDL's own state may already have it up again when select goes down.) */
 		if (k == SDLK_LSHIFT || k == SDLK_RSHIFT)
 			shift_held = 1;
-		if ((mods & 4) && k == SDLK_c)
+		if (box.tb)
 		{
-			windocopy(&app);
+			box_key(k, mods);
 			break;
 		}
-		if ((mods & 4) && (k == SDLK_h || k == SDLK_s) && have_doc && !app.issearching)
+		if ((mods & 4) && k == SDLK_c)
+		{
+			if (have_sel && sel_text)
+				SDL_SetClipboardText(sel_text);
+			break;
+		}
+		if ((mods & 4) && have_doc && !app.issearching && (k == SDLK_h || k == SDLK_s || k == SDLK_z || k == SDLK_y))
 		{
 			if (k == SDLK_h)
 				highlight();
-			else
+			else if (k == SDLK_s)
 				save(NULL);
+			else
+				undo(k == SDLK_y || (mods & 1));
 			break;
 		}
 		switch (k)
@@ -1366,6 +2244,11 @@ static void on_event(const SDL_Event *e)
 	{
 		/* Typed characters, one byte at a time (pdfapp's search text is UTF-8; its commands are ASCII). */
 		int mods = modifiers() & ~1;
+		if (box.tb)
+		{
+			box_type(e->text.text);
+			break;
+		}
 		for (const unsigned char *s = (const unsigned char *)e->text.text; *s; s++)
 			if (app.issearching || *s < 128)
 				on_key(*s, mods);
@@ -1377,6 +2260,10 @@ static void on_event(const SDL_Event *e)
 		mouse_y = px(e->motion.y);
 		if (dragging)
 			bar_drag(mouse_y);
+		else if (grab == GRAB_BOX && box.tb)
+			box_press(1, 1);
+		else if (grab != GRAB_NONE)
+			page_drag();
 		else
 			on_mouse(mouse_x, mouse_y, 0, modifiers(), 0);
 		break;
@@ -1388,11 +2275,6 @@ static void on_event(const SDL_Event *e)
 		{
 			/* A press on the bar, and its release, are the bar's: pdfapp (selection, links) never sees them. */
 			int b = 1 << e->button.button, button = e->button.button, down = e->type == SDL_MOUSEBUTTONDOWN;
-			/* Select with Shift held selects text, as the menu button dragged does: pdfapp's selecting button, till it is let go. */
-			if (button == 1 && down)
-				shift_select = shift_held || (modifiers() & 1) != 0;
-			if (button == 1 && shift_select)
-				button = 3;
 			if (e->type == SDL_MOUSEBUTTONDOWN && bar && have_doc && mouse_x >= app.winw)
 			{
 				bar_buttons |= b;
@@ -1407,23 +2289,27 @@ static void on_event(const SDL_Event *e)
 			}
 			else
 			{
-				on_mouse(mouse_x, mouse_y, button, modifiers(), down ? 1 : -1);
-				/* Select let go where it went down, on a note or a highlight: its text is shown. */
-				if (button == 1 && down)
+				/* (The menu button in the box is for its menu: pdfapp selects nothing under it.) */
+				if (button != 1 && !in_box(mouse_x, mouse_y))
+					on_mouse(mouse_x, mouse_y, button, modifiers(), down ? 1 : -1);
+				else if (button == 1 && down && in_box(mouse_x, mouse_y))
 				{
-					click_x = mouse_x;
-					click_y = mouse_y;
+					grab = GRAB_BOX;
+					box_press(e->button.clicks, shift_held);
 				}
-				else if (button == 1 && click_x >= 0)
-				{
-					if (abs(mouse_x - click_x) < px(4) && abs(mouse_y - click_y) < px(4))
-						show_note(mouse_x, mouse_y);
-					click_x = -1;
-				}
+				else if (button == 1 && down && have_doc)
+					page_press(e->button.clicks, shift_held || (modifiers() & 1));
+				else if (button == 1 && !down)
+					page_release();
 			}
 		}
 		/* The menu: the middle button, or the right one let go where it went down (dragged, it selects text to copy). */
-		if (e->button.button == 2 && e->type == SDL_MOUSEBUTTONDOWN)
+		if ((e->button.button == 2 || e->button.button == 3) && in_box(mouse_x, mouse_y) && menu_x < 0)
+		{
+			if (e->type == SDL_MOUSEBUTTONUP)
+				show_box_menu();
+		}
+		else if (e->button.button == 2 && e->type == SDL_MOUSEBUTTONDOWN)
 			show_menu(mouse_x, mouse_y);
 		else if (e->button.button == 3 && e->type == SDL_MOUSEBUTTONDOWN)
 		{
@@ -1440,6 +2326,11 @@ static void on_event(const SDL_Event *e)
 	case SDL_MOUSEWHEEL:
 	{
 		int dy = e->wheel.y, dx = e->wheel.x;
+		if (!(modifiers() & 5) && fz_abs(e->wheel.preciseX) < 0.5f && fz_abs(e->wheel.preciseY) < 0.5f)
+		{
+			fine_wheel(e->wheel.preciseX, e->wheel.preciseY);
+			break;
+		}
 		if (e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED)
 		{
 			dy = -dy;
@@ -1471,6 +2362,7 @@ static void open_file(const char *path)
 	fz_context *ctx = app.ctx;
 	char name[PATH_MAX];
 	fz_strlcpy(name, path, sizeof name);
+	box_close(0);
 	if (have_doc)
 		pdfapp_close(&app);
 	have_doc = 0;
@@ -1521,6 +2413,14 @@ static void usage(void)
 		"\t-f\tstart full screen\n"
 		"Keys: F1 lists them (on standard error).\n");
 	exit(1);
+}
+
+/* Text is being selected, the pointer at the window's top or bottom edge or past it (its place is given kept to the window),
+   and there is more of the page that way. */
+static int selecting_past(void)
+{
+	return grab == GRAB_TEXT && moved && have_doc && app.imgh > app.winh
+		&& ((mouse_y <= px(1) && app.pany < 0) || (mouse_y >= app.winh - px(2) && app.pany > app.winh - app.imgh));
 }
 
 int muview_main(int argc, char **argv)
@@ -1639,6 +2539,8 @@ int muview_main(int argc, char **argv)
 					if (timeout < 0 || t < timeout)
 						timeout = t;
 				}
+				if (selecting_past() && (timeout < 0 || timeout > 30))
+					timeout = 30;
 				if (turn_pending || bar_redraw)
 				{
 					int t = bar_redraw || SDL_TICKS_PASSED(now, turn_at) ? 0 : (int)(turn_at - now);
@@ -1655,6 +2557,7 @@ int muview_main(int argc, char **argv)
 			if (close_wanted && !closing)
 			{
 				close_wanted = 0;
+				box_close(1);
 				if (changed && have_doc)
 					ask(THEN_CLOSE);
 				else
@@ -1662,6 +2565,8 @@ int muview_main(int argc, char **argv)
 			}
 			if (closing)
 				break;
+			if (wanted)
+				box_close(1);
 			if (wanted && changed && have_doc)
 			{
 				SDL_free(held);
@@ -1703,6 +2608,16 @@ int muview_main(int argc, char **argv)
 				}
 				resize_w = resize_h = -1;
 			}
+			/* Another page is shown: the box's is kept as it is. */
+			if (box.tb && box.page != app.pageno)
+				box_close(1);
+			/* Text being selected past the window's edge: the page scrolls on. */
+			if (selecting_past() && SDL_TICKS_PASSED(now, scroll_at))
+			{
+				scroll_at = now + 30;
+				app.pany = fz_clampi(app.pany + (mouse_y <= px(1) ? px(16) : -px(16)), app.winh - app.imgh, 0);
+				select_between(press_at, page_point(mouse_x, mouse_y));
+			}
 			fit_page_to_window();
 			update_bar();
 			if (dirty)
@@ -1732,6 +2647,7 @@ int muview_main(int argc, char **argv)
 		fz_drop_context(ctx);
 		return 1;
 	}
+	fz_free(ctx, sel_text);
 	if (ui_font)
 		fz_drop_font(ctx, ui_font);
 	SDL_DestroyWindow(window);
