@@ -765,8 +765,9 @@ static void on_mouse(int x, int y, int button, int mods, int state)
 }
 
 /* Print: the document handed to lpr, which has the page print it with the browser's own print. A PDF
-   goes as it is; anything else (XPS, EPUB, CBZ...) is made a PDF in /tmp by mutool convert first, which
-   lpr removes. Neither is waited for: lpr says what went wrong on standard error. */
+   goes as it is; anything else (XPS, EPUB, CBZ...) is made a PDF by mutool convert first, which
+   lpr removes: in /tmp/.ossys, the part of /tmp that confined programs do not have (OSSys's ADR 0178), or in /tmp when a
+   confined program runs this. Neither is waited for: lpr says what went wrong on standard error. */
 static void print_document(void)
 {
 	const char *path = app.docpath;
@@ -782,7 +783,7 @@ static void print_document(void)
 	}
 	else
 	{
-		char *argv[] = { "/bin/sh", "-c", "t=$(mktemp /tmp/PDF-print.XXXXXX) && mutool convert -F pdf -o \"$t\" \"$1\" && exec lpr -r -J \"$2\" \"$t\"; rm -f \"$t\"; exit 1",
+		char *argv[] = { "/bin/sh", "-c", "at=/tmp/.ossys; [ -d $at ] || mkdir -m 700 $at 2>/dev/null || at=/tmp; t=$(mktemp $at/PDF-print.XXXXXX) && mutool convert -F pdf -o \"$t\" \"$1\" && exec lpr -r -J \"$2\" \"$t\"; rm -f \"$t\"; exit 1",
 			"sh", (char *)path, (char *)base, NULL };
 		r = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
 	}
